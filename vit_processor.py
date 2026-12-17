@@ -17719,10 +17719,6 @@ class GalleryView(W.QWidget):
         outer = W.QVBoxLayout(self)
         outer.setContentsMargins(4, 4, 4, 4)
         top = W.QHBoxLayout()
-        back = W.QPushButton("Close gallery")
-        back.setToolTip("Back to the map")
-        back.clicked.connect(lambda: main._centre_to(main.vsplit))
-        top.addWidget(back)
         b = W.QPushButton("Render (max 50)")
         top.addWidget(b)
         b_exp = W.QPushButton("Export gallery...")
@@ -26759,6 +26755,7 @@ class MainWindow(W.QMainWindow):
         elif page is self.vsplit and cur is not self.vsplit and not getattr(self, "_panel_was_hidden", False):
             self.panel_btn.setChecked(False)
         self.centre_stack.setCurrentWidget(page)
+        self.gallery_close.setVisible(page is getattr(self, "gallery_view", None))
         for arrow, pg_ in ((self.bl_arrow, getattr(self, "bl_view", None)), (self.fill_arrow, getattr(self, "fill_view", None))):
             want = page is pg_
             if arrow.isChecked() != want:
@@ -26867,6 +26864,12 @@ class MainWindow(W.QMainWindow):
         self.panel_btn.setToolTip("Hide the tabs on the right so the map fills the window (F4). Drag the divider to resize them instead")
         self.panel_btn.toggled.connect(self.toggle_panel)
         bar.addWidget(self.panel_btn)
+        self.gallery_close = W.QToolButton()
+        self.gallery_close.setText("Close gallery")
+        self.gallery_close.setToolTip("Close the gallery and go back to the map")
+        self.gallery_close.clicked.connect(lambda: self._centre_to(self.vsplit))
+        self.gallery_close.setVisible(False)
+        bar.addWidget(self.gallery_close)
         bar.addStretch(1)
         self.cand_lbl = W.QLabel("selection: 0 px")
         bar.addWidget(self.cand_lbl)
