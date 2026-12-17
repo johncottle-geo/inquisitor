@@ -17689,130 +17689,156 @@ class PhaseGallery(W.QDialog):
                 vb.autoRange()
 
 
-class GalleryDialog(W.QDialog):
+class _TileHost(W.QWidget):
+    """The area the gallery's maps are placed in by hand: it reports every resize so they can be laid out again."""
+
+    def __init__(self, on_resize):
+        super().__init__()
+        self._on_resize = on_resize
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._on_resize()
+
+
+class GalleryView(W.QWidget):
+    """The gallery, shown in the main window in place of the map. The maps are placed by hand: the window is split into the grid that makes them
+    largest (cells left over stay empty), each map gets the biggest size its cell allows in its own shape, and its colour bar sits right beside it."""
+    BAR_W = 66                          # width of a colour bar with its numbers
+    GAP = 6                             # space between cells
+
     def __init__(self, main):
-        super().__init__(main)
+        super().__init__()
         self.main = main
-        self.setWindowTitle("Gallery")
-        self.resize(1250, 800)
         lay = W.QHBoxLayout(self)
+        lay.setContentsMargins(4, 4, 4, 4)
         left = W.QVBoxLayout()
+        back = W.QPushButton("Back to map")
+        back.clicked.connect(lambda: main._centre_to(main.vsplit))
+        left.addWidget(back)
         self.pick = CheckList(element_box=True)
         self.pick.set_items(main.s.layer_names(), [])
+        self.pick.setMaximumWidth(230)
         left.addWidget(self.pick, 1)
         self.g_scale = W.QCheckBox("scale bar")
         self.g_scale.setChecked(main.scale_chk.isChecked())
-        self.g_scale.setToolTip("Starts from the scale bar setting of the main panel (length too)")
+        self.g_scale.setToolTip("Starts from the scale bar setting of the Display tab (length too)")
         self.g_bar = W.QCheckBox("colour scale")
         self.g_bar.setChecked(True)
         self.g_title = W.QCheckBox("titles")
         self.g_title.setChecked(True)
         for c in (self.g_scale, self.g_bar, self.g_title):
             left.addWidget(c)
-            c.toggled.connect(lambda _=False: self.render() if self.glw.ci.items else None)
+            c.toggled.connect(lambda _=False: self.render() if self._tiles else None)
         b = W.QPushButton("Render (max 50)")
         left.addWidget(b)
         lay.addLayout(left, 0)
-        self.glw = pg.GraphicsLayoutWidget()
-        lay.addWidget(self.glw, 1)
-        self._pairs = []
-        self._timer = QtCore.QTimer(self)
-        self._timer.setSingleShot(True)
-        self._timer.timeout.connect(self._tighten)
+        self.host = _TileHost(self._layout_tiles)
+        lay.addWidget(self.host, 1)
+        self._tiles = []                # (tile widget, plot, colour bar or None, map rectangle)
+        self._rect = None
+        self._cols = 1
         self._regrid = QtCore.QTimer(self)
         self._regrid.setSingleShot(True)
         self._regrid.timeout.connect(self._maybe_regrid)
         b.clicked.connect(self.render)
         self.pick.elem_edit.returnPressed.connect(self.render)
 
+    def refresh_names(self):
+        """The layer list as it is now (layers come and go), keeping the ticks that still exist."""
+        keep = [x for x in self.pick.checked() if x in set(self.main.s.layer_names())]
+        self.pick.set_items(self.main.s.layer_names(), keep)
+
+    def _fit(self, n, cols):
+        """Size of one map (width, height) when n maps go in a grid of this many columns: as large as the cell allows, in the map's own shape."""
+        rect = self._rect or self.main.view.rect
+        A = max(rect.width(), 1e-9) / max(rect.height(), 1e-9)
+        rows = int(np.ceil(n / cols))
+        Wd, Ht = max(self.host.width(), 100), max(self.host.height(), 100)
+        bw = (self.BAR_W + 2) if self.g_bar.isChecked() else 0
+        cw, ch = Wd / cols - self.GAP, Ht / rows - self.GAP
+        w = min(cw - bw, ch * A)
+        return max(w, 0.0), max(w, 0.0) / A
+
     def _best_cols(self, n):
         """The number of columns that makes the maps largest: every grid from one column to one row is tried against the window and the
-        map's shape (colour bar and gaps included), and the one with the biggest tile wins."""
-        rect = self.main.view.rect
-        A = max(rect.width(), 1e-9) / max(rect.height(), 1e-9)
-        Wd, Ht = max(self.glw.width(), 100), max(self.glw.height(), 100)
-        bar = 78 if self.g_bar.isChecked() else 6
+        map's shape (colour bar included), and the one with the biggest map wins. Cells left over stay empty."""
         best, best_area = 1, -1.0
         for c in range(1, n + 1):
-            r = int(np.ceil(n / c))
-            cw, ch = Wd / c - bar, Ht / r
-            if cw <= 0 or ch <= 0:
-                continue
-            w = min(cw, ch * A)
-            if w * (w / A) > best_area:
-                best, best_area = c, w * (w / A)
+            w, h = self._fit(n, c)
+            if w * h > best_area + 1e-6:
+                best, best_area = c, w * h
         return best
+
+    def _layout_tiles(self):
+        """Place every tile in its cell, centred, at the size that fits. Cheap: runs on every resize."""
+        n = len(self._tiles)
+        if not n:
+            return
+        cols = self._cols
+        rows = int(np.ceil(n / cols))
+        Wd, Ht = self.host.width(), self.host.height()
+        cw, ch = Wd / cols, Ht / rows
+        w, h = self._fit(n, cols)
+        w, h = max(int(w), 16), max(int(h), 16)
+        for i, (tile, p, bar, rect) in enumerate(self._tiles):
+            r, c = divmod(i, cols)
+            bw = (self.BAR_W + 2) if bar is not None else 0
+            tile.setGeometry(int(c * cw + (cw - w - bw) / 2), int(r * ch + (ch - h) / 2), w + bw, h)
+            lay = tile.ci.layout
+            lay.setColumnFixedWidth(0, w)
+            lay.setRowFixedHeight(0, h)
+            if bar is not None:
+                lay.setColumnFixedWidth(1, self.BAR_W)
+            p.setRange(xRange=(rect.left(), rect.right()), yRange=(rect.top(), rect.bottom()), padding=0)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        if self._pairs:
-            self._timer.start(150)
-            self._regrid.start(300)
+        if self._tiles:
+            self._regrid.start(250)
 
     def _maybe_regrid(self):
         """After a resize, redraw with a different number of columns if another grid now fits the window better."""
-        if self._pairs and self._best_cols(len(self._pairs)) != getattr(self, "_cols", None):
+        if self._tiles and self._best_cols(len(self._tiles)) != self._cols:
             self.render()
-
-    def _tighten(self):
-        """Size each map cell to the picture drawn in it and put the colour bar right against it, so neither floats at the far edge of a
-        wide cell. Called after every render and resize, from the cell sizes the layout gives."""
-        lay = self.glw.ci.layout
-        try:
-            for p, bar, rect in self._pairs:
-                p.setMaximumWidth(_QMAX)
-                p.setMaximumHeight(_QMAX)
-                if bar is not None:
-                    bar.setMaximumHeight(_QMAX)
-            lay.activate()
-            A = max(rect.width(), 1e-9) / max(rect.height(), 1e-9)
-            sizes = []
-            for p, bar, rect in self._pairs:
-                g = p.geometry()
-                w = min(g.width(), g.height() * A)
-                sizes.append((p, bar, rect, w, w / A))
-            for p, bar, rect, w, h in sizes:
-                p.setMaximumWidth(int(w) + 2)
-                p.setMaximumHeight(int(h) + 2)
-                lay.setAlignment(p, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                if bar is not None:
-                    bar.setMaximumHeight(int(h))
-                    lay.setAlignment(bar, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-            lay.setHorizontalSpacing(3)
-            lay.activate()
-            for p, bar, rect, w, h in sizes:
-                p.setRange(xRange=(rect.left(), rect.right()), yRange=(rect.top(), rect.bottom()), padding=0)
-        except RuntimeError:
-            pass
+        else:
+            self._layout_tiles()
 
     @safe
     def render(self):
         m = self.main
         specs = self.pick.checked()[:50]
-        self.glw.clear()
-        self._pairs = []
+        for tile, _p, _b, _r in self._tiles:
+            tile.setParent(None)
+            tile.deleteLater()
+        self._tiles = []
         if not specs:
             return
         n = len(specs)
-        cols = self._cols = self._best_cols(n)
+        self._rect = rect = QtCore.QRectF(m.view.rect)
+        self._cols = self._best_cols(n)
         lut = get_lut(m.cmap_box.currentText(), m.rev_chk.isChecked())
         st = bg_style(m.bg_box.currentText())
-        self.glw.setBackground(st["live"])
+        self.host.setStyleSheet(f"background: {pg.mkColor(st['live']).name()};")
         fg = QtGui.QColor(*st["fg"])
         v = parse_float(m.scale_len.text())
         length_um = (v * (1000.0 if m.scale_unit.currentText() == "mm" else 1.0)) if v and v > 0 else 0.0
-        rect = QtCore.QRectF(m.view.rect)
         inv = m.invert_chk.isChecked()
         first = None
         for i, sp in enumerate(specs):
+            tile = pg.GraphicsLayoutWidget(parent=self.host)
+            tile.setFrameShape(W.QFrame.Shape.NoFrame)
+            tile.setBackground(st["live"])
+            tile.ci.layout.setContentsMargins(0, 0, 0, 0)
+            tile.ci.layout.setSpacing(2)
             vb = MapViewBox()
-            row, col = i // cols, (i % cols) * 2
-            p = self.glw.addPlot(row=row, col=col, viewBox=vb)
+            p = tile.addPlot(row=0, col=0, viewBox=vb)
             p.setAspectLocked(True)
             vb.invertY(inv)
             p.hideAxis("bottom")
             p.hideAxis("left")
             p.hideButtons()
+            p.layout.setContentsMargins(0, 0, 0, 0)
             a = display_values(m.s.get_layer(sp), m.scale_box.currentText())
             lo, hi = auto_levels(a, m.p_lo.value(), m.p_hi.value())
             it = pg.ImageItem()
@@ -17837,16 +17863,16 @@ class GalleryDialog(W.QDialog):
                 bar = pg.ColorBarItem(values=(lo, hi if hi > lo else lo + 1e-9), colorMap=cm, interactive=False, width=14)
                 bar.axis.setPen(fg)
                 bar.axis.setTextPen(fg)
-                self.glw.addItem(bar, row=row, col=col + 1)
-                self.glw.ci.layout.setColumnFixedWidth(col + 1, 70)
-            p.setRange(xRange=(rect.left(), rect.right()), yRange=(rect.top(), rect.bottom()), padding=0.01)
-            self._pairs.append((p, bar, rect))
+                tile.addItem(bar, row=0, col=1)
+            self._tiles.append((tile, p, bar, rect))
+            tile.show()
             if first is None:
                 first = p
             else:
                 p.setXLink(first)
                 p.setYLink(first)
-        self._timer.start(60)
+        self._layout_tiles()
+        QtCore.QTimer.singleShot(0, self._layout_tiles)
 
 
 # ----------------------------------------------------------------------------- main window
@@ -26885,9 +26911,8 @@ class MainWindow(W.QMainWindow):
                            2: (pc_row,)}
         self._mode_rows[2] = (pc_row, self.dstack)
         self._mode_all = (self.disp_layer, cm_row, self.scale_box, pc_row, lv_row, self.dstack)
-        self.invert_chk = W.QCheckBox("first line at top (invert Y axis)")
-        self.invert_chk.setChecked(True)
-        f.addRow("", self.invert_chk)
+        self.invert_chk = W.QCheckBox("first line at top (invert Y axis)")     # set in Preferences, kept here so the rest of the code reads one place
+        self.invert_chk.setChecked(QtCore.QSettings("LASS", "VitProcessor").value("invert_y", True, type=bool))
 
         f.addRow(self._layers_tab())
         g3 = W.QGroupBox("Scale bar and label")
@@ -26992,6 +27017,7 @@ class MainWindow(W.QMainWindow):
         self.man_lo.editingFinished.connect(self._levels_edited)
         self.man_hi.editingFinished.connect(self._levels_edited)
         self.invert_chk.toggled.connect(lambda c: self.view.vb.invertY(c))
+        self.view.vb.invertY(self.invert_chk.isChecked())
         self.only_box.currentIndexChanged.connect(lambda _: self.refresh_display())
         return w
 
@@ -28431,8 +28457,12 @@ class MainWindow(W.QMainWindow):
     def open_gallery(self):
         if not self.s.map:
             raise ValueError("Build a map first")
-        self.gallery_dlg = GalleryDialog(self)
-        self.gallery_dlg.show()
+        if getattr(self, "gallery_view", None) is None:          # built on first use: it reads Display tab settings
+            self.gallery_view = GalleryView(self)
+            self.centre_stack.addWidget(self.gallery_view)
+        else:
+            self.gallery_view.refresh_names()
+        self._centre_to(self.gallery_view)
 
     @safe
     def open_zircon(self):
@@ -30000,7 +30030,7 @@ class MainWindow(W.QMainWindow):
             return True
         p = wd
         while p is not None:
-            if isinstance(p, (PhaseGallery, GalleryDialog, MontageDialog)):
+            if isinstance(p, (PhaseGallery, MontageDialog)):
                 return True
             p = p.parentWidget()
         return False
@@ -30113,6 +30143,9 @@ class MainWindow(W.QMainWindow):
         order.addItems([self.order_box.itemText(i) for i in range(self.order_box.count())])
         order.setCurrentIndex(self.order_box.currentIndex())
         f.addRow("Row order", order)
+        inv = W.QCheckBox("First line at the top of the map (invert the Y axis)")
+        inv.setChecked(self.invert_chk.isChecked())
+        f.addRow("Map orientation", inv)
         gbox = W.QComboBox()
         gbox.addItems(["Follow theme", "White", "Black"])
         gbox.setCurrentText(GRAPH_BG.capitalize() if GRAPH_BG else "Follow theme")
@@ -30167,6 +30200,8 @@ class MainWindow(W.QMainWindow):
         if (theme.currentText() == "Light") != getattr(self, "theme_light", True):
             self.set_theme(theme.currentText() == "Light")
         self.apply_graph_bg(gbox.currentText())
+        QtCore.QSettings("LASS", "VitProcessor").setValue("invert_y", inv.isChecked())
+        self.invert_chk.setChecked(inv.isChecked())
         self.apply_preferences(order.currentText(), folder.text().strip())
 
     def apply_constants(self, vals):
