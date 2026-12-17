@@ -15362,6 +15362,7 @@ class MapView(W.QWidget):
         self.bar = pg.ColorBarItem(values=(0, 1), colorMap=make_cmap("viridis"), interactive=False, width=14)
         self.win.addItem(self.bar, row=0, col=1)
         self.rect = None
+        self.data_rect = None            # the part of rect that holds data (set when a map is built)
         self.base_hidden = False
         self.marker = pg.PlotCurveItem(pen=pg.mkPen((255, 240, 0), width=3))
         self.marker.setZValue(22)
@@ -15430,7 +15431,12 @@ class MapView(W.QWidget):
         self.bar.setLevels((lo, hi))
 
     def fit(self):
-        self.vb.autoRange()
+        """Fit the view to the pixels that hold data, so a skewed or partly empty scan fills the window and sits in the middle."""
+        r = self.data_rect or self.rect
+        if r is None:
+            self.vb.autoRange()
+        else:
+            self.vb.setRange(r, padding=0.02)
 
     def _moved(self, pos):
         if self.rect is not None and self.plot.sceneBoundingRect().contains(pos):
@@ -17788,18 +17794,7 @@ class GalleryView(W.QWidget):
         self.main.statusBar().showMessage(f"Gallery saved to {p} ({pm.width()} x {pm.height()} px)")
 
     def _data_rect(self, full):
-        """The rectangle (in map units) around the pixels that hold data, so empty corners of the scan area are left out of every tile."""
-        try:
-            valid = np.asarray(self.main.s.map.valid, bool)
-            ny, nx = valid.shape
-            rows, cols = np.where(valid)
-            if not rows.size:
-                return full
-            i0, i1, j0, j1 = rows.min(), rows.max() + 1, cols.min(), cols.max() + 1
-            return QtCore.QRectF(full.left() + full.width() * j0 / nx, full.top() + full.height() * i0 / ny,
-                                 full.width() * (j1 - j0) / nx, full.height() * (i1 - i0) / ny)
-        except Exception:
-            return full
+        return self.main.data_rect(full)
 
     def refresh_names(self):
         """The layer list as it is now (layers come and go), keeping the ticks that still exist."""
@@ -28051,6 +28046,7 @@ class MainWindow(W.QMainWindow):
         self.view.set_outlines([])
         self.view.set_geometry(g)
         self.view.vb.invertY(self.invert_chk.isChecked())
+        self.view.data_rect = self.data_rect(self.view.rect)
         self.refresh_layer_lists()
         self.dstack.prune(s.layer_names())
         first = next((l for l in ("28Si", "29Si", "90Zr", "44Ca") if l in s.labels), s.labels[0])
@@ -28074,6 +28070,20 @@ class MainWindow(W.QMainWindow):
         if getattr(s, "rebuild_note", ""):
             msg += ". " + s.rebuild_note
         self.statusBar().showMessage(msg)
+
+    def data_rect(self, full):
+        """The rectangle (map units) around the measured pixels inside the scan rectangle `full`. Falls back to `full`."""
+        try:
+            valid = np.asarray(self.s.map.valid, bool)
+            ny, nx = valid.shape
+            rows, cols = np.where(valid)
+            if not rows.size:
+                return full
+            i0, i1, j0, j1 = rows.min(), rows.max() + 1, cols.min(), cols.max() + 1
+            return QtCore.QRectF(full.left() + full.width() * j0 / nx, full.top() + full.height() * i0 / ny,
+                                 full.width() * (j1 - j0) / nx, full.height() * (i1 - i0) / ny)
+        except Exception:
+            return full
 
     def build_presets(self):
         self.quick_names = {}
