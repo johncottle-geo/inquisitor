@@ -28131,11 +28131,7 @@ class MainWindow(W.QMainWindow):
         ms = [i for i in self.s.infos if self._group_of(i) == key]
         for i in ms:
             if text == "Sample":
-                flagged = i.note.startswith("far in") or i.note == "other image"      # set apart by auto-grouping: stays out until ticked by hand
-                i.role, i.rm, i.manual = "sample", "", True
-                i.use = not flagged
-                if not flagged:
-                    i.note = ""
+                i.role, i.rm, i.use, i.note, i.manual = "sample", "", True, "", True
             elif text == "Standard":
                 i.role, i.use, i.note, i.manual = "standard", True, "", False
                 i.rm = i.rm or i.image_name.strip()
