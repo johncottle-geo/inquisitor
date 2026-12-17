@@ -27942,7 +27942,7 @@ class MainWindow(W.QMainWindow):
         r = W.QHBoxLayout()
         self.ident_btn = W.QPushButton("Identify")
         self.ident_btn.setToolTip(self.IDENT_TIP)
-        self.ident_btn.clicked.connect(safe(self.identify_run))
+        self.ident_btn.clicked.connect(self.identify_run)
         r.addWidget(self.ident_btn)
         r.addStretch(1)
         v.addLayout(r)
@@ -27963,11 +27963,11 @@ class MainWindow(W.QMainWindow):
         r = W.QHBoxLayout()
         b = W.QPushButton("Save ticked as minerals")
         b.setToolTip("Adds each ticked row to the Minerals list below. Rows with the same name are merged")
-        b.clicked.connect(safe(self.identify_save))
+        b.clicked.connect(self.identify_save)
         r.addWidget(b)
         self.ident_incl_btn = W.QPushButton("Look for inclusions inside it...")
         self.ident_incl_btn.setToolTip("Opens the manual Find inclusions tool with the chosen mineral as the host")
-        self.ident_incl_btn.clicked.connect(safe(self.identify_to_inclusions))
+        self.ident_incl_btn.clicked.connect(self.identify_to_inclusions)
         r.addWidget(self.ident_incl_btn)
         r.addStretch(1)
         v.addLayout(r)
@@ -28024,6 +28024,7 @@ class MainWindow(W.QMainWindow):
             if t and anyv:
                 top.setExpanded(True)
 
+    @safe
     def identify_run(self):
         s = self.s
         if not s.map:
@@ -28091,6 +28092,7 @@ class MainWindow(W.QMainWindow):
                 m |= self.ident_props[r]["mask"]
         self.set_preview(m)
 
+    @safe
     def identify_save(self):
         t = self.ident_table
         saved = []
@@ -28117,6 +28119,7 @@ class MainWindow(W.QMainWindow):
         self.statusBar().showMessage("Saved: " + ", ".join(saved))
         self.ident_status.setText("Saved: " + ", ".join(saved) + f".  Unassigned: {int(self.s.unassigned().sum()):,} px")
 
+    @safe
     def identify_to_inclusions(self):
         names = [n for n in self.s.phases]
         if not names:
