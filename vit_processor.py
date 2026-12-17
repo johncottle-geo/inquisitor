@@ -14171,7 +14171,7 @@ p, li { margin-top: 2px; margin-bottom: 2px; }
 
 <h3>5. Minerals</h3>
 <ul>
-<li>Work top to bottom: <span class="k">1 Find pixels</span>, <span class="k">2 Refine, combine, save mineral</span>, <span class="k">3 Separate and check grains</span>, <span class="k">4 Your minerals</span>.</li>
+<li>Work top to bottom: <span class="k">1 Find pixels</span>, <span class="k">2 Refine, combine, save mineral</span>, <span class="k">3 Separate and check grains</span>, <span class="k">4 Minerals</span>.</li>
 <li>Pick one method to find a mineral: click around a grain, a recipe, threshold, rules, biplot, wand, shapes or group what is left.</li>
 <li>For inclusions, save the host first, then use <span class="k">Find inclusions</span> or group what is left with the host chosen. The host is taken out of every pixel, so what remains is the inclusion's own signal.</li>
 <li><span class="k">Interrogate</span> lists what a group holds that the host does not, with a shortlist of mineral names. The names are candidates to check, not an answer.</li>
@@ -27501,7 +27501,7 @@ class MainWindow(W.QMainWindow):
         return outer
 
     def _minerals_list_group(self):
-        g = W.QGroupBox("4. Your minerals")
+        g = W.QGroupBox("4. Minerals")
         v = W.QVBoxLayout(g)
         self.ph_table = W.QTableWidget(0, 8)
         self.ph_table.setHorizontalHeaderLabels(["Show", "Fill / outline", "Name", "Pixels", "Area mm2", "Mean", "Median", "Ratio of sums"])
