@@ -13977,7 +13977,7 @@ THEMES = {
     },
 }
 THEME_LABELS = {"printshop": "Print shop", "light": "Light", "dark": "Dark"}
-DEFAULT_THEME = "printshop"
+DEFAULT_THEME = "light"
 CURRENT_ACCENT = THEMES[DEFAULT_THEME]["accent"]
 
 
