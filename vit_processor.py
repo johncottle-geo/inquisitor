@@ -21817,7 +21817,12 @@ class BaselineView(W.QWidget):
             o = next((o for o in self.options(lab) if o["spec"] == spec), None)
             if o is not None:
                 sd = float(np.sqrt(np.nanmean((o["obs"] - o["pred"]) ** 2)))
-                lo, hi = pg.PlotDataItem(x, yy - sd), pg.PlotDataItem(x, yy + sd)
+                lo_v, hi_v = yy - sd, yy + sd
+                if self.logy.isChecked():     # the band is not a plotted curve, so the log axis does not convert it: do it here
+                    pos = y[np.isfinite(y) & (y > 0)]
+                    floor = 0.5 * float(pos.min()) if pos.size else 1e-3
+                    lo_v, hi_v = np.log10(np.maximum(lo_v, floor)), np.log10(np.maximum(hi_v, floor))
+                lo, hi = pg.PlotDataItem(x, lo_v), pg.PlotDataItem(x, hi_v)
                 fill = pg.FillBetweenItem(lo, hi, brush=pg.mkBrush(*self.FAMILY[vc.spec_family(spec)], 60))
                 self.plt.addItem(fill)
                 self.plt.plot([], [], pen=pg.mkPen(*self.FAMILY[vc.spec_family(spec)], 120, width=6), name=f"\u00b11 sd of a held-out stretch ({sd:,.3g} cps)")
