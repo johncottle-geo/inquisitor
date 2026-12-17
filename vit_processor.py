@@ -14171,7 +14171,7 @@ p, li { margin-top: 2px; margin-bottom: 2px; }
 
 <h3>5. Minerals</h3>
 <ul>
-<li>Work top to bottom: <span class="k">1 Find pixels</span>, <span class="k">2 Refine, combine, save mineral</span>, <span class="k">3 Separate and check grains</span>, <span class="k">4 Minerals</span>.</li>
+<li>Work top to bottom: <span class="k">1 Find pixels</span>, <span class="k">2 Refine, combine, save mineral</span>, <span class="k">3 Minerals</span>, <span class="k">4 Separate and check grains</span>.</li>
 <li>Pick one method to find a mineral: click around a grain, a recipe, threshold, rules, biplot, wand, shapes or group what is left.</li>
 <li>For inclusions, save the host first, then use <span class="k">Find inclusions</span> or group what is left with the host chosen. The host is taken out of every pixel, so what remains is the inclusion's own signal.</li>
 <li><span class="k">Interrogate</span> lists what a group holds that the host does not, with a shortlist of mineral names. The names are candidates to check, not an answer.</li>
@@ -27489,8 +27489,8 @@ class MainWindow(W.QMainWindow):
         iv.addWidget(self._find_group(dispw))
         iv.addWidget(self._result_bar())
         self.sep_group = self._separate_group()
-        iv.addWidget(self.sep_group)
         iv.addWidget(self._minerals_list_group())
+        iv.addWidget(self.sep_group)
         iv.addStretch(1)
         sa = self.min_scroll = W.QScrollArea()
         sa.setWidgetResizable(True)
@@ -27501,7 +27501,7 @@ class MainWindow(W.QMainWindow):
         return outer
 
     def _minerals_list_group(self):
-        g = W.QGroupBox("4. Minerals")
+        g = W.QGroupBox("3. Minerals")
         v = W.QVBoxLayout(g)
         self.ph_table = W.QTableWidget(0, 8)
         self.ph_table.setHorizontalHeaderLabels(["Show", "Fill / outline", "Name", "Pixels", "Area mm2", "Mean", "Median", "Ratio of sums"])
@@ -27558,7 +27558,7 @@ class MainWindow(W.QMainWindow):
         self.grain_chk = W.QCheckBox("Colour every grain of the saved minerals differently")
         self.grain_chk.setToolTip("Each grain gets its own colour with white lines between touching grains, so you can see at a glance "
                                   "which crystals are split or merged. Hover a grain to read its number. Fix grains with "
-                                  "'Edit a saved mineral' in step 3.")
+                                  "'Edit a saved mineral' in step 4.")
         self.grain_chk.toggled.connect(lambda _on: self.refresh_overlays())
         v.addWidget(self.grain_chk)
         self._ph_loading = False
@@ -29120,15 +29120,15 @@ class MainWindow(W.QMainWindow):
         if name in s.phases:
             self.ph_table.selectRow(list(s.phases).index(name))
         self.statusBar().showMessage(f"{name}: {int(s.phases[name].mask.sum()):,} px saved"
-                                     + (f" as {n_grains} separate grains. Use 'Inside the crystals of' under Group what is left to find inclusions" if n_grains else ". Press 'Separate grains' in step 3 to separate touching crystals"))
+                                     + (f" as {n_grains} separate grains. Use 'Inside the crystals of' under Group what is left to find inclusions" if n_grains else ". Press 'Separate grains' in step 4 to separate touching crystals"))
 
-    # ------------------------------------------------------------------ separate grains (Minerals tab step 3 and the tool dialog)
+    # ------------------------------------------------------------------ separate grains (Minerals tab step 4 and the tool dialog)
     def _separate_group(self):
-        g = Fold("3. Separate and check grains", False)         # closed until needed; it opens by itself when grains are separated or edited
+        g = Fold("4. Separate and check grains", False)         # closed until needed; it opens by itself when grains are separated or edited
         v = g.vbox
         b = W.QPushButton("Separate grains")
         b.setStyleSheet("font-weight: bold;")
-        b.setToolTip("Cut touching crystals apart and list the doubtful grains. Works on the current result (saved under the step 2 name) or, when there is none, on the mineral you just saved or selected in step 4")
+        b.setToolTip("Cut touching crystals apart and list the doubtful grains. Works on the current result (saved under the step 2 name) or, when there is none, on the mineral you just saved or selected in step 3")
         b.clicked.connect(lambda: self.separate_now())
         v.addWidget(b)
         r = W.QHBoxLayout()
@@ -29136,10 +29136,10 @@ class MainWindow(W.QMainWindow):
         self.sep_settings_btn.setCheckable(True)
         self.sep_settings_btn.setToolTip("Neck threshold and the other separation settings, and separate again with them")
         b2 = W.QPushButton("Edit existing grains")
-        b2.setToolTip("Open the grains a mineral already has (no new cutting) to check and fix them. Uses the mineral selected in step 4")
+        b2.setToolTip("Open the grains a mineral already has (no new cutting) to check and fix them. Uses the mineral selected in step 3")
         b2.clicked.connect(lambda: self.review_load_mineral())
         b3 = W.QPushButton("Reset")
-        b3.setToolTip("Throw away every split and merge of the mineral selected in step 4 and go back to grains made of touching pixels. Asks first")
+        b3.setToolTip("Throw away every split and merge of the mineral selected in step 3 and go back to grains made of touching pixels. Asks first")
         b3.clicked.connect(lambda: self.review_reset_touching())
         r.addWidget(self.sep_settings_btn)
         r.addWidget(b2)
@@ -29277,7 +29277,7 @@ class MainWindow(W.QMainWindow):
         return W.QMessageBox.question(self, "Separate grains", text) == W.QMessageBox.StandardButton.Yes
 
     def sep_dialog_open(self):
-        """True while the grains of a mineral are being checked in step 3."""
+        """True while the grains of a mineral are being checked in step 4."""
         return self.sep_lab is not None and bool(self.rev_target)
 
     def sep_valid(self):
@@ -29341,7 +29341,7 @@ class MainWindow(W.QMainWindow):
                 or self._confirm(f"'{name}' already exists. Replace it with the separated grains?"))
 
     def _target_mineral(self):
-        """The saved mineral step 3 should work on: the one selected in step 4, else the one named in step 2, else the only one."""
+        """The saved mineral step 4 should work on: the one selected in step 3, else the one named in step 2, else the only one."""
         sel = self.selected_phase_names()
         if len(sel) == 1:
             return sel[0]
@@ -29362,10 +29362,10 @@ class MainWindow(W.QMainWindow):
             res = self.current_result()
             self.sep_close()
             if res is None or not res.any():
-                # no live result: refine the grains of a saved mineral (the one selected in step 4, or the one just saved)
+                # no live result: refine the grains of a saved mineral (the one selected in step 3, or the one just saved)
                 name = self._target_mineral()
                 if not name:
-                    raise ValueError("Save a mineral in step 2 first, or select one in step 4")
+                    raise ValueError("Save a mineral in step 2 first, or select one in step 3")
                 if self.s.has_grain_edits(name):
                     self.review_load_mineral()
                     return
@@ -29407,7 +29407,7 @@ class MainWindow(W.QMainWindow):
     def review_reset_touching(self, ask=True):
         name = self._target_mineral()
         if not name:
-            raise ValueError("Select one mineral in step 4 first")
+            raise ValueError("Select one mineral in step 3 first")
         if ask and W.QMessageBox.question(self, "Reset grains", f"Remove every split and merge of {name} and go back to touching pixels?") \
                 != W.QMessageBox.StandardButton.Yes:
             return
@@ -29420,7 +29420,7 @@ class MainWindow(W.QMainWindow):
     def review_load_mineral(self):
         name = self._target_mineral()
         if not name:
-            raise ValueError("Select one mineral in step 4 first")
+            raise ValueError("Select one mineral in step 3 first")
         self.sep_close()
         mask = self.s.phases[name].mask
         self.sep_src = mask.copy()
@@ -29609,7 +29609,7 @@ class MainWindow(W.QMainWindow):
         """Apply new grain labels to the mineral shown in the grains table, in the open editing session or straight to the saved grains."""
         name, lab = self._grains_source()
         if lab is None:
-            raise ValueError("Select one mineral in step 4 first")
+            raise ValueError("Select one mineral in step 3 first")
         new = np.asarray(new, np.int32)
         if self.sep_valid() and name == self.rev_target:
             self._rev_apply(new, text, [], [], {})
@@ -29653,7 +29653,7 @@ class MainWindow(W.QMainWindow):
         """Area, size and shape of the selected grains as a CSV."""
         name, lab = self._grains_source()
         if lab is None:
-            raise ValueError("Select one mineral in step 4 first")
+            raise ValueError("Select one mineral in step 3 first")
         df = vc.grain_shapes(self.s, lab > 0, labels=lab)
         df = df[df["grain"].isin(ids)].reset_index(drop=True)
         if path is None:
