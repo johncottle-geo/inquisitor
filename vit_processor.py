@@ -27698,6 +27698,15 @@ class MainWindow(W.QMainWindow):
         self.exp_rmunc = _spin(0, 50, 2.0, 1, 0.5, " %")
         r_u.addWidget(self.exp_rmunc)
         v.addLayout(r_u)
+        g_img = W.QGroupBox("Map image")
+        gl = W.QHBoxLayout(g_img)
+        b_img = W.QPushButton("Save current map as PNG...")
+        b_img.setToolTip("The map as drawn on the Display tab (layers, 'Show only within', mask, colour bar, scale bar and background), at 2x. "
+                         "Use Gallery on the Display tab for several layers at once")
+        b_img.clicked.connect(self.save_map_png)
+        gl.addWidget(b_img)
+        gl.addStretch(1)
+        v.addWidget(g_img)
         b = W.QPushButton("Export to folder...")
         b.setStyleSheet("font-weight: bold; padding: 6px;")
         b.clicked.connect(self.export)
@@ -28719,8 +28728,17 @@ class MainWindow(W.QMainWindow):
         ov.pt = self.label_pt.value()
         ov.update()
 
+    @safe
+    def save_map_png(self):
+        if not self.s.map:
+            raise ValueError("Build a map first")
+        if self.centre_stack.currentWidget() is not self.vsplit:
+            self._centre_to(self.vsplit)                    # the map has to be on screen to be drawn
+            QtWidgets.QApplication.processEvents()
+        self.save_png()
+
     def save_png(self):
-        p, _ = W.QFileDialog.getSaveFileName(self, "Save view", "map.png", "PNG (*.png)")
+        p, _ = W.QFileDialog.getSaveFileName(self, "Save view", os.path.join(self._last_dir(), "map.png"), "PNG (*.png)")
         if p:
             self.export_view_png(p)
             self.statusBar().showMessage(f"Saved {p} ({self.bg_box.currentText()} background)")
