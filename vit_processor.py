@@ -14607,7 +14607,7 @@ class Switch(W.QAbstractButton):
         on = self.isChecked()
         w, h = self.width(), self.height()
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QtGui.QColor(52, 168, 83) if on else QtGui.QColor(175, 175, 175))
+        p.setBrush(QtGui.QColor("#D9714E") if on else self.palette().color(QtGui.QPalette.ColorRole.Mid))   # the theme's orange accent
         p.drawRoundedRect(QtCore.QRectF(1, 1, w - 2, h - 2), (h - 2) / 2, (h - 2) / 2)
         d = h - 6
         x = w - 3 - d if on else 3
