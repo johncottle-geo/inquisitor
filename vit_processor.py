@@ -15349,6 +15349,7 @@ class MapView(W.QWidget):
         self.plot.setAspectLocked(True)
         self.plot.hideAxis("left")
         self.plot.hideAxis("bottom")
+        self.plot.hideButtons()                    # no auto-range "A" button over the map
         self.overlay = MapOverlay(self.vb)
         self.vb.invertY(True)
         self.items = {}
