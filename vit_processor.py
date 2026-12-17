@@ -1051,6 +1051,7 @@ class BaselineSegments:
     cps: np.ndarray                  # nseg x nch float64
     n_lines: int = 0
     n_dropped: int = 0               # cycles rejected as outliers or washout
+    dt: float = 0.01                 # cycle time, seconds (counting noise of a mean in cps is mean / (dt * cycles))
 
     @property
     def ok(self):
@@ -1093,7 +1094,8 @@ def _segment_of_line(source, info, labels, skip_s, reject):
         mean = np.where(z > 3.0, m2, mean)
     idx = {l: i for i, l in enumerate(labs)}
     row = np.array([mean[idx[l]] if l in idx else np.nan for l in labels], float)
-    return tm, int(keep.sum()), row, dropped
+    dt = float(np.median(np.diff(np.sort(t[ok])))) if ok.sum() > 1 else float("nan")
+    return tm, int(keep.sum()), row, dropped, dt
 
 
 def baseline_segments(source, infos, labels, skip_s=0.75, reject=True):
@@ -1107,7 +1109,8 @@ def baseline_segments(source, infos, labels, skip_s=0.75, reject=True):
     t = np.array([rows[i][0] for i in order])
     n = np.array([rows[i][1] for i in order])
     cps = np.vstack([rows[i][2] for i in order])
-    return BaselineSegments(list(labels), t, n, cps, len(bg), int(sum(r[3] for r in rows)))
+    dts = [r[4] for r in rows if np.isfinite(r[4]) and r[4] > 0]
+    return BaselineSegments(list(labels), t, n, cps, len(bg), int(sum(r[3] for r in rows)), float(np.median(dts)) if dts else 0.01)
 
 
 def _norm_x(t, lo, hi):
@@ -1221,7 +1224,7 @@ def compare_baseline_methods(seg, specs, channels, folds=8):
             curve = fit_baseline_curve(sp["method"], seg.t[tr], seg.n[tr], Y[tr], seg.t[te], sp.get("degree", 3), sp.get("smooth", 0.5), sp.get("auto", False))
             pred[te] = curve
         p = np.clip(pred, 0, None)
-        var = (p + 0.5) / seg.n[:, None]
+        var = (p + 0.5) / (seg.dt * seg.n[:, None])
         chi = np.nanmean((Y - pred) ** 2 / var, axis=0)
         rel = np.nanmedian(np.abs(Y - pred) / np.maximum(np.abs(Y), 1.0), axis=0)
         res.append(dict(spec=dict(sp), chi2=float(np.nanmedian(chi)), rel_pct=float(100 * np.nanmedian(rel)), per_channel=chi))
