@@ -5530,23 +5530,30 @@ def identify_minerals(sess, candidates, min_px=6, floor=1.0, progress=None, max_
             allmed = {e: float(np.nanmedian(logs[e][ok])) for e in els}
             cuts = {e: sess.auto_cutoff(e) for e in els}
             named = {}
+            lib_els = set()
+            for n_ in matrix:
+                lib_els |= set(MINERAL_LIB[n_]["key"]) | set(MINERAL_LIB[n_]["trace"])
+            use_els = [e for e in els if e in lib_els]
+            masks = {}
             for c in range(best_k):
                 m = (lab == c)
                 m = small_patches_removed(m, min_px) if m.sum() > min_px else m
-                if m.sum() < min_px:
-                    continue
+                if m.sum() >= min_px:
+                    masks[c] = m
+            med = {c: {e: float(np.nanmedian(logs[e][m])) for e in use_els} for c, m in masks.items()}
+            for c, m in masks.items():
                 present, strong = set(), set()
-                for e in els:
-                    med = float(np.nanmedian(logs[e][m]))
-                    d = med - allmed[e]
-                    hi = cuts[e] is not None and 10 ** med >= cuts[e]
-                    if hi or d >= 0.3:
+                for e in use_els:
+                    vals = [med[k][e] for k in med]
+                    lo, hi_ = min(vals), max(vals)
+                    rel = (med[c][e] - lo) / (hi_ - lo) if hi_ - lo >= 0.25 else (0.7 if cuts[e] is not None and 10 ** med[c][e] >= cuts[e] else 0.0)
+                    if rel >= 0.6:
                         present.add(e)
-                    if d >= 0.5 and hi:
+                    if rel >= 0.9 and hi_ - lo >= 0.25:
                         strong.add(e)
                 comp = _quantified_wt(sess, m, [e for e in measured if e not in _NOT_MEASURED])
-                ranked = name_candidates(present, strong, measured, matrix, comp)
-                txt = "high: " + ", ".join(sorted(present, key=lambda e: -float(np.nanmedian(logs[e][m]) - allmed[e]))[:5])
+                ranked = name_candidates(present, strong, set(use_els), matrix, comp)
+                txt = "high: " + ", ".join(sorted(present, key=lambda e: -med[c][e])[:5])
                 if ranked and ranked[0][1] >= 0.35:
                     nm, sc, why = ranked[0]
                     alts = ranked[1:]
