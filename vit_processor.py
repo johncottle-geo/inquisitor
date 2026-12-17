@@ -14220,14 +14220,14 @@ p, li { margin-top: 2px; margin-bottom: 2px; }
 <li>Save figure writes what you see as a PNG, on a black, white or transparent background.</li>
 </ul>
 
-<h3>10. Zircon domains and ages</h3>
-<p>Minerals tab, <span class="k">Zircon domains...</span>, after the U-Pb set-up.</p>
+<h3>10. Domains inside minerals and ages</h3>
+<p>Minerals tab, <span class="k">Domains inside minerals...</span>, after the U-Pb set-up.</p>
 <ul>
 <li>Every grain, domain or virtual spot is a set of pixels. Its date comes from the pooled counts (ratio of sums), with a delete-a-block jackknife error and the MSWD of its blocks.</li>
 <li>Domains come from depth below the grain edge, clustering, merged tiles, concentric bands or age bands.</li>
 <li>Dates can be 206/238, concordia, 207Pb-corrected or Tera-Wasserburg. Discordance is filtered by the Aitchison distance to concordia.</li>
 <li>The Population page draws KDEs and probability density plots. The MDA page applies the ten methods of Sundell et al. (2024). The Sampling page gives the grains needed and the capture curve.</li>
-<li>Leave out inclusions, cracks and altered zircon with rules on any layer. Flagged pixels show red and drop out of every table.</li>
+<li>Leave out inclusions, cracks and altered material with rules on any layer. Flagged pixels show red and drop out of every table.</li>
 <li>Tables carry <span class="k">&lt;date&gt;_se</span> (internal) and <span class="k">&lt;date&gt;_se_tot</span> (internal plus systematic, in quadrature).</li>
 </ul>
 
@@ -21157,7 +21157,7 @@ class QuantPanel(W.QWidget):
         self.m_note.setStyleSheet("color:#8a5a00")
         gl.addRow(self.m_note)
         adv.add(g)
-        gs = W.QGroupBox("Systematic and external uncertainty (1 sigma, added in quadrature to the internal error in the zircon module)")
+        gs = W.QGroupBox("Systematic and external uncertainty (1 sigma, added in quadrature to the internal error in the domains window)")
         sl_ = W.QFormLayout(gs)
         self.s_ext = _spin(0.0, 20.0, 0.0, 2, 0.1, " %")
         self.s_ext.setToolTip("Blanket external reproducibility, percent of the date. Typical for LA-ICPMS zircon: 1 to 2 %. Use the estimate button to see what your "
@@ -23027,7 +23027,7 @@ class ZirconDialog(W.QDialog):
         self.ctx = None
         self.tab = pd.DataFrame()
         self.spots = pd.DataFrame()
-        self.setWindowTitle("Zircon domains and sampling")
+        self.setWindowTitle("Domains inside minerals and sampling")
         scr = QtGui.QGuiApplication.primaryScreen()
         av = scr.availableGeometry() if scr is not None else QtCore.QRect(0, 0, 1600, 1000)
         self.resize(max(1300, int(av.width() * 0.9)), max(800, int(av.height() * 0.9)))
@@ -23193,7 +23193,7 @@ class ZirconDialog(W.QDialog):
         for x in (b, b2, b3):
             r.addWidget(x)
         v.addLayout(r)
-        mg = W.QGroupBox("Leave out inclusions, cracks and altered zircon (from trace layers)")
+        mg = W.QGroupBox("Leave out inclusions, cracks and altered material (from trace layers)")
         ml = W.QGridLayout(mg)
         self.mask_rules = W.QPlainTextEdit()
         self.mask_rules.setMaximumHeight(70)
@@ -23267,7 +23267,7 @@ class ZirconDialog(W.QDialog):
         if not want:
             raise ValueError("No P, Al, Ca, Fe, La or Ce channel in the map")
         self.mask_rules.setPlainText("\n".join(want))
-        self.mnote0.setText("Suggested rules. Look at the flagged pixels (red) before you trust them: a real, dated zircon can be rich in P or LREE.")
+        self.mnote0.setText("Suggested rules. Look at the flagged pixels (red) before you trust them: a real, dated grain can be rich in P or LREE.")
 
     @safe
     def whole_grains(self):
@@ -27520,7 +27520,7 @@ class MainWindow(W.QMainWindow):
                 ("Show all", self.show_all_phases, ""),
                 ("Gallery...", self.open_phase_gallery, "One tile per mineral, with a layer shown only inside it"),
                 ("Grain montage...", self.open_grain_montage, "Cut every grain of the selected mineral out and line them up in one frame, drawn with any layers"),
-                ("Zircon domains...", self.open_zircon, "Dated minerals: find core and rim domains inside grains, date them from pooled counts, place virtual spots, build a population and ask how many grains you need"),
+                ("Domains inside minerals...", self.open_zircon, "Dated minerals: find core and rim domains inside grains, date them from pooled counts, place virtual spots, build a population and ask how many grains you need"),
                 ("Interrogate...", self.open_inspector, "What is in the selected mineral or group that the host is not: fingerprint, REE pattern, ratios, name suggestions"),
                 ("Edit selected", self.phase_to_edit, "Load the selected mineral as the current result so you can refine it and save it again"),
                 ("Merge", self.merge_phases, "Merge the selected minerals into the first one"),
