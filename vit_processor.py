@@ -1357,6 +1357,7 @@ class BaselineModel:
         self._seg = {}                  # seg_key -> BaselineSegments
         self._curve = None              # (fit_key + seg_key, tgrid, curve float32)
         self._lock = threading.RLock()
+        self.progress = None               # optional callable(text, percent): the window sets it while a long step runs
         self.note = ""
         self.no_bg = False              # set once the file is known to have no Background lines
         self.channels = None            # the isotopes the map will keep (the automatic choice is made for these); None means all
@@ -1396,7 +1397,8 @@ class BaselineModel:
                 chans = list(self.channels) if self.channels else list(self.labels)
                 segs = self.ensure_skips(SKIP_GRID)
                 table = {}
-                for sk, sg in segs.items():
+                for n_, (sk, sg) in enumerate(segs.items()):
+                    self._note(f"Choosing the skip at start for each isotope: testing {sk:g} s ({n_ + 1} of {len(segs)})", 30 + 50 * n_ / max(len(segs), 1))
                     if not sg.ok or len(sg.t) < 8:
                         continue
                     r = compare_baseline_methods(sg, [parse_spec("lowess:0.9")], chans)
@@ -1437,7 +1439,8 @@ class BaselineModel:
                     for l in chans:
                         if l in sk:
                             by.setdefault(sk[l], []).append(l)
-                    for s_, ls in by.items():
+                    for n_, (s_, ls) in enumerate(by.items()):
+                        self._note(f"Choosing the best fit for each isotope: skip {s_:g} s ({n_ + 1} of {len(by)})", 80 + 15 * n_ / max(len(by), 1))
                         sg = self.segs_for(s_)
                         c1, s1 = auto_choose(sg if sg.ok else seg, ls, degree=self.settings.degree)
                         ch.update(c1)
@@ -1483,12 +1486,21 @@ class BaselineModel:
     def active(self):
         return bool(self.settings.enabled and self.source is not None)
 
+    def _note(self, text, pct):
+        cb = self.progress
+        if cb is not None:
+            try:
+                cb(text, pct)
+            except Exception:
+                pass
+
     def ensure_skips(self, skips):
         """Reduce the Background lines for several skips in one pass over the file and keep them, so a sweep does not read the lines again."""
         with self._lock:
             reject = bool(self.settings.reject)
             need = [round(float(x), 3) for x in skips if (round(float(x), 3), reject) not in self._seg]
             if need:
+                self._note("Reading the Background lines", 5)
                 got = baseline_segments_multi(self.source, self.infos or [], self.labels, need, reject)
                 for sk, sg in got.items():
                     self._seg[(sk, reject)] = sg
@@ -21501,6 +21513,7 @@ class BaselineView(W.QWidget):
         super().__init__()
         self.win = win
         self._busy = False
+        self._note = lambda *_a: None
         self._opts = {}                 # (label, seg key, channels) -> list of option dicts ranked best first
         self._plotted = set()           # spec strings drawn over the fit
         v = W.QVBoxLayout(self)
@@ -21786,15 +21799,44 @@ class BaselineView(W.QWidget):
         return sorted((l for l in want if l in have), key=key)
 
     def refresh(self):
-        """Read the Background stretches and rebuild the table for the isotopes that are ticked."""
+        """Read the Background stretches and rebuild the table for the isotopes that are ticked, with a small progress window while it works."""
+        w = self.win
+        if w.s.source is None or not w.s.infos:
+            self.info.setText("Open a .vit file first.")
+            return
+        dlg = W.QProgressDialog("Reading the Background lines", None, 0, 100, self.window())
+        dlg.setWindowTitle("Subtract baseline")
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setMinimumDuration(250)                    # nothing appears when the step is quick (it was already worked out)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+        dlg.setMinimumWidth(460)
+        dlg.setValue(0)
+
+        def note(text, pct):
+            dlg.setLabelText(text)
+            dlg.setValue(int(pct))
+            W.QApplication.processEvents(QtCore.QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+        self._note = note
+        w.s.baseline.progress = note
+        try:
+            self._refresh()
+        finally:
+            w.s.baseline.progress = None
+            self._note = lambda *_a: None
+            dlg.close()
+            dlg.deleteLater()
+
+    def _refresh(self):
         w = self.win
         bl = w.s.baseline
         if w.s.source is None or not w.s.infos:
             self.info.setText("Open a .vit file first.")
             return
-        W.QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        note = self._note
         try:
             bl.set_channels(self.kept())
+            note("Reading the Background lines", 2)
             self.seg = bl.segments()
             if not self.seg.ok:
                 self.table.setRowCount(0)
@@ -21806,7 +21848,7 @@ class BaselineView(W.QWidget):
             spec = bl.specs()
             _ch, score = bl.auto()
         finally:
-            W.QApplication.restoreOverrideCursor()
+            bl.progress = None
         st = bl.settings
         names = self.kept()
         keep_sel = self.current()
@@ -21855,6 +21897,7 @@ class BaselineView(W.QWidget):
                 t.selectRow(row)
         finally:
             self._busy = False
+        self._note("Scoring the fit options and drawing the curve", 97)
         self.plot()
 
     def score_of(self, label, spec, auto_score):
