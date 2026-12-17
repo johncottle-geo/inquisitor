@@ -27174,18 +27174,16 @@ class MainWindow(W.QMainWindow):
 
 
         r = W.QHBoxLayout()
-        b_gal, b_png = W.QPushButton("Gallery..."), W.QPushButton("Save view as PNG...")
+        b_gal = W.QPushButton("Gallery...")
         self.bg_box = W.QComboBox()
         self.bg_box.addItems(list(BG_CHOICES))
         self.bg_box.setToolTip("Background of the map view and of the saved PNG. Transparent leaves empty pixels and the area around the map see-through")
         self.bg_box.currentTextChanged.connect(lambda t: style_graphics(self.view.win, t))
         r.addWidget(b_gal)
-        r.addWidget(b_png)
         f.addRow(r)
-        f.addRow("Background (view and PNG)", self.bg_box)
+        f.addRow("Background (view and exports)", self.bg_box)
         style_graphics(self.view.win, self.bg_box.currentText())
         b_gal.clicked.connect(self.open_gallery)
-        b_png.clicked.connect(self.save_png)
         for wdg in (self.cmap_box, self.scale_box):
             wdg.currentIndexChanged.connect(lambda _: self.refresh_display())
         for wdg in (self.rev_chk, self.manual_chk):
