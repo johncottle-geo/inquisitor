@@ -13959,17 +13959,79 @@ CHECKED, UNCHECKED = Qt.CheckState.Checked, Qt.CheckState.Unchecked
 
 # -- colour themes: the LAXative palette (light by default), one orange accent shared by both ---------
 THEMES = {
+    "printshop": {                       # the LAXative printed-form look: warm paper, hard black rules, square corners, red accent
+        "label": "Print shop", "style": "printshop",
+        "bg": "#F4F2EC", "panel": "#E6E2D8", "input": "#FFFFFF", "border": "#111111",
+        "ink": "#111111", "muted": "#5E5B52", "accent": "#C21F2B", "hover": "#A81822",
+        "on_accent": "#FFFFFF", "view": "#D9D5C9", "disabled": "#9A968B", "rule": "#CFCABD",
+    },
     "dark": {
         "bg": "#141413", "panel": "#1D1D1B", "input": "#262624", "border": "#3A3936",
         "ink": "#F5F1E8", "muted": "#A9A7A0", "accent": "#D9714E", "hover": "#E88A65",
-        "on_accent": "#141413", "view": "#0D0D0C", "disabled": "#6E6C66",
+        "on_accent": "#141413", "view": "#0D0D0C", "disabled": "#6E6C66", "rule": "#3A3936",
     },
     "light": {
         "bg": "#F5F1E8", "panel": "#FBF9F4", "input": "#FFFFFF", "border": "#CFC9BC",
         "ink": "#1D1D1B", "muted": "#6B685F", "accent": "#D9714E", "hover": "#C25F3D",
-        "on_accent": "#141413", "view": "#E7E2D6", "disabled": "#A7A294",
+        "on_accent": "#141413", "view": "#E7E2D6", "disabled": "#A7A294", "rule": "#CFC9BC",
     },
 }
+THEME_LABELS = {"printshop": "Print shop", "light": "Light", "dark": "Dark"}
+DEFAULT_THEME = "printshop"
+CURRENT_ACCENT = THEMES[DEFAULT_THEME]["accent"]
+
+
+def _qss_fill(text, t, fonts):
+    for k in sorted(t, key=len, reverse=True):
+        text = text.replace("@" + k, str(t[k]))
+    return text.replace("@sans", fonts[0]).replace("@mono", fonts[1])
+
+
+def theme_fonts():
+    """(sans, mono) families for the Print shop theme: the first of each list that is installed."""
+    have = set(QtGui.QFontDatabase.families())
+    pick = lambda opts: next((f for f in opts if f in have), opts[-1])
+    return pick(("IBM Plex Sans", "Helvetica Neue", "Segoe UI", "DejaVu Sans")), pick(("IBM Plex Mono", "Menlo", "Consolas", "DejaVu Sans Mono"))
+
+
+QSS_PRINTSHOP = """
+QWidget { font-family: "@sans"; }
+QDoubleSpinBox, QSpinBox, QTableWidget, QTableView, QTreeWidget { font-family: "@mono"; }
+QToolTip { background: @panel; color: @ink; border: 1px solid @ink; padding: 3px; }
+QMenuBar { background: @bg; border-bottom: 2px solid @ink; }
+QMenu { background: @panel; border: 1px solid @ink; }
+QStatusBar { background: @panel; color: @muted; border-top: 2px solid @ink; font-family: "@mono"; font-size: 11px; }
+QGroupBox { border: 1px solid @ink; border-radius: 0px; }
+QTabWidget::pane { border: 1px solid @ink; border-radius: 0px; }
+QTabBar::tab { background: @panel; color: @ink; border: 1px solid @ink; border-bottom: none; border-radius: 0px; margin-right: -1px; padding: 5px 14px; }
+QTabBar::tab:selected { background: @ink; color: @bg; font-weight: 600; border-top: 1px solid @ink; }
+QTabBar::tab:hover:!selected { background: @rule; border: 1px solid @ink; border-bottom: none; }
+QTabBar QToolButton { background: @panel; border: 1px solid @ink; border-radius: 0px; }
+QTabBar QToolButton:hover { background: @rule; }
+QPushButton, QToolButton { background: @panel; color: @ink; border: 1px solid @ink; border-radius: 0px; font-weight: 500; }
+QPushButton:hover, QToolButton:hover { background: @rule; border: 1px solid @ink; }
+QPushButton:pressed, QToolButton:pressed, QToolButton:checked { background: @accent; color: @on_accent; border: 1px solid @ink; }
+QPushButton:disabled, QToolButton:disabled { color: @disabled; border: 1px solid @disabled; }
+QPushButton#primary { background: @accent; color: @on_accent; border: 1px solid @ink; font-weight: 700; }
+QPushButton#primary:hover { background: @hover; }
+QPushButton#primary:disabled { background: @rule; color: @disabled; border: 1px solid @disabled; }
+QLineEdit, QComboBox, QListWidget, QTextEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox { border: 1px solid @ink; border-radius: 0px; }
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus { border: 1px solid @accent; }
+QComboBox QAbstractItemView { border: 1px solid @ink; }
+QListWidget::item { border-bottom: 1px solid @rule; }
+QTableView { gridline-color: @rule; border: 1px solid @ink; }
+QHeaderView::section { border-right: 1px solid @rule; border-bottom: 1px solid @ink; font-weight: 600; }
+QCheckBox::indicator, QRadioButton::indicator { border: 1px solid @ink; border-radius: 0px; }
+QRadioButton::indicator { border-radius: 8px; }
+QCheckBox::indicator:checked, QRadioButton::indicator:checked { background: @ink; border: 1px solid @ink; }
+QCheckBox::indicator:hover, QRadioButton::indicator:hover { border: 1px solid @accent; }
+QProgressBar { border: 1px solid @ink; border-radius: 0px; }
+QProgressBar::chunk { background: @accent; border-radius: 0px; }
+QScrollBar::handle { background: @rule; border: 1px solid @ink; border-radius: 0px; }
+QScrollBar::handle:hover { background: @accent; }
+QSplitter::handle { background: @rule; }
+QSplitter::handle:hover { background: @accent; }
+"""
 
 
 def build_stylesheet(t, arrows=None):
@@ -14032,7 +14094,8 @@ QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
 QScrollBar::add-page, QScrollBar::sub-page {{ background: none; }}
 QSplitter::handle {{ background: {border}; }}
 QScrollArea {{ border: none; }}
-""".format(arrow_left=(arrows or ("", ""))[0], arrow_right=(arrows or ("", ""))[1], **t)
+""".format(arrow_left=(arrows or ("", ""))[0], arrow_right=(arrows or ("", ""))[1], **t) + (
+        _qss_fill(QSS_PRINTSHOP, t, theme_fonts()) if t.get("style") == "printshop" else "")
 
 
 def tab_arrow_images(t):
@@ -14739,7 +14802,7 @@ class Switch(W.QAbstractButton):
         on = self.isChecked()
         w, h = self.width(), self.height()
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QtGui.QColor("#D9714E") if on else self.palette().color(QtGui.QPalette.ColorRole.Mid))   # the theme's orange accent
+        p.setBrush(QtGui.QColor(CURRENT_ACCENT) if on else self.palette().color(QtGui.QPalette.ColorRole.Mid))   # the theme's orange accent
         p.drawRoundedRect(QtCore.QRectF(1, 1, w - 2, h - 2), (h - 2) / 2, (h - 2) / 2)
         d = h - 6
         x = w - 3 - d if on else 3
@@ -30290,21 +30353,24 @@ class MainWindow(W.QMainWindow):
             self.order_box.setCurrentIndex(i)
 
     # ---- theme
-    def set_theme(self, light, save=True):
-        """Light is the default. The dark theme keeps the same orange accent."""
-        t = THEMES["light" if light else "dark"]
+    def set_theme(self, name, save=True):
+        """name: 'printshop' (the default), 'light' or 'dark'. A bool is read the old way (True = light)."""
+        global CURRENT_ACCENT
+        if isinstance(name, bool):
+            name = "light" if name else "dark"
+        name = name if name in THEMES else DEFAULT_THEME
+        t = THEMES[name]
+        CURRENT_ACCENT = t["accent"]
         self.setPalette(theme_palette(t))
         self.setStyleSheet(build_stylesheet(t, tab_arrow_images(t)))
-        self.theme_light = bool(light)
-        a = getattr(self, "dark_theme_action", None)
-        if a is not None and a.isChecked() == light:
-            a.blockSignals(True)
-            a.setChecked(not light)
-            a.blockSignals(False)
+        self.theme_name = name
+        self.theme_light = name != "dark"
         self.restyle_plots()
+        for sw in self.findChildren(Switch):
+            sw.update()
         if save:
             try:
-                QtCore.QSettings("LASS", "VitProcessor").setValue("theme", "light" if light else "dark")
+                QtCore.QSettings("LASS", "VitProcessor").setValue("theme_name", name)
             except Exception:
                 pass
 
@@ -30322,7 +30388,7 @@ class MainWindow(W.QMainWindow):
     def restyle_plots(self):
         """Plot colours: the graph background chosen in Preferences (black or white), else the theme's. Maps are left alone."""
         global PLOTS_LIGHT
-        t = THEMES["light" if getattr(self, "theme_light", True) else "dark"]
+        t = THEMES[getattr(self, "theme_name", DEFAULT_THEME)]
         gb = GRAPH_BG if GRAPH_BG in ("black", "white") else ""
         bgc = {"black": "#000000", "white": "#FFFFFF"}.get(gb, t["view"])
         fg = QtGui.QColor({"black": "#F0F0F0", "white": "#202020"}.get(gb, t["ink"]))
@@ -30371,16 +30437,16 @@ class MainWindow(W.QMainWindow):
 
     def _load_theme(self):
         try:
-            light = QtCore.QSettings("LASS", "VitProcessor").value("theme", "light") != "dark"
+            name = str(QtCore.QSettings("LASS", "VitProcessor").value("theme_name", DEFAULT_THEME))      # the old "theme" key is not read: Print shop is the new default
         except Exception:
-            light = True
+            name = DEFAULT_THEME
         global GRAPH_BG
         try:
             g = QtCore.QSettings("LASS", "VitProcessor").value("graph_bg", "theme")
         except Exception:
             g = "theme"
         GRAPH_BG = g if g in ("black", "white") else ""
-        self.set_theme(light, save=False)
+        self.set_theme(name, save=False)
 
     PREF_CONSTS = (("hg_ratio", float), ("ch204", str), ("ch202", str), ("sys_decay", bool), ("sys_l238_pct", float), ("sys_l235_pct", float))
 
@@ -30435,8 +30501,9 @@ class MainWindow(W.QMainWindow):
         gbox.setCurrentText(GRAPH_BG.capitalize() if GRAPH_BG else "Follow theme")
         f.addRow("Graph background", gbox)
         theme = W.QComboBox()
-        theme.addItems(["Light", "Dark"])
-        theme.setCurrentText("Light" if getattr(self, "theme_light", True) else "Dark")
+        for k, lab in THEME_LABELS.items():
+            theme.addItem(lab, k)
+        theme.setCurrentIndex(max(theme.findData(getattr(self, "theme_name", DEFAULT_THEME)), 0))
         f.insertRow(0, "Theme", theme)
         row = W.QHBoxLayout()
         folder = W.QLineEdit(st.value("rm_folder", "") or self.s.rm_folder or "")
@@ -30481,8 +30548,8 @@ class MainWindow(W.QMainWindow):
             return
         self.apply_constants(dict(hg_ratio=hg.value(), ch204=c204.text().strip() or "204Pb", ch202=c202.text().strip() or "202Hg",
                                   sys_decay=dec.isChecked(), sys_l238_pct=l238.value(), sys_l235_pct=l235.value()))
-        if (theme.currentText() == "Light") != getattr(self, "theme_light", True):
-            self.set_theme(theme.currentText() == "Light")
+        if theme.currentData() != getattr(self, "theme_name", DEFAULT_THEME):
+            self.set_theme(theme.currentData())
         self.apply_graph_bg(gbox.currentText())
         QtCore.QSettings("LASS", "VitProcessor").setValue("invert_y", inv.isChecked())
         self.invert_chk.setChecked(inv.isChecked())
