@@ -1737,6 +1737,30 @@ def plan_map(source, infos, progress=None):
                    float(np.nanmedian(cycles)) if np.isfinite(cycles).any() else float("nan"))
 
 
+def data_bbox(ok):
+    """(row0, row1, col0, col1, outside) around the main body of a boolean (ny, nx) mask of pixels that hold values: upper limits exclusive,
+    outside = how many pixels fall outside the box. A few thin lines that run far to one side (lines set apart in X or Y) would stretch the box
+    over empty space, so a column or row only counts when it holds at least a tenth of what a typical column or row of the body holds.
+    Returns None if the mask is empty."""
+    ok = np.asarray(ok, bool)
+    if not ok.any():
+        return None
+    colc, rowc = ok.sum(axis=0), ok.sum(axis=1)
+
+    def keep(cnt):
+        pos = cnt[cnt > 0]
+        thr = max(2.0, 0.10 * float(np.percentile(pos, 90)))
+        idx = np.where(cnt >= thr)[0]
+        return idx if idx.size else np.where(cnt > 0)[0]
+    cols, rows = keep(colc), keep(rowc)
+    i0, i1, j0, j1 = int(rows.min()), int(rows.max()) + 1, int(cols.min()), int(cols.max()) + 1
+    pr, pc = int(0.03 * (i1 - i0)), int(0.03 * (j1 - j0))          # a little room, so the thin tips of a slanted scan are not cut off
+    i0, i1 = max(i0 - pr, 0), min(i1 + pr, ok.shape[0])
+    j0, j1 = max(j0 - pc, 0), min(j1 + pc, ok.shape[1])
+    outside = int(ok.sum() - ok[i0:i1, j0:j1].sum())
+    return i0, i1, j0, j1, outside
+
+
 @dataclass
 class MapData:
     labels: list
@@ -17922,6 +17946,8 @@ class GalleryView(W.QWidget):
                 p.setYLink(first)
         self._layout_tiles()
         QtCore.QTimer.singleShot(0, self._layout_tiles)
+        if getattr(m, "crop_note", ""):
+            m.statusBar().showMessage(m.crop_note)
 
 
 # ----------------------------------------------------------------------------- main window
@@ -27887,7 +27913,11 @@ class MainWindow(W.QMainWindow):
         ms = [i for i in self.s.infos if self._group_of(i) == key]
         for i in ms:
             if text == "Sample":
-                i.role, i.rm, i.use, i.note, i.manual = "sample", "", True, "", True
+                flagged = i.note.startswith("far in") or i.note == "other image"      # set apart by auto-grouping: stays out until ticked by hand
+                i.role, i.rm, i.manual = "sample", "", True
+                i.use = not flagged
+                if not flagged:
+                    i.note = ""
             elif text == "Standard":
                 i.role, i.use, i.note, i.manual = "standard", True, "", False
                 i.rm = i.rm or i.image_name.strip()
@@ -28071,15 +28101,20 @@ class MainWindow(W.QMainWindow):
             pass
         self.view.fit()
         self.thr_tool.load_layer()
+        crop_note = getattr(self, "crop_note", "")
         self.build_presets()
         msg = f"Map: {g.ny} lines x {g.nx} pixels, pixel {g.dx:g} um, line pitch {abs(g.dy):g} um, {len(s.labels)} channels, {len(s.standards)} standard lines"
         if getattr(s, "rebuild_note", ""):
             msg += ". " + s.rebuild_note
+        if crop_note:
+            msg += ". " + crop_note
         self.statusBar().showMessage(msg)
 
     def data_rect(self, full, arrays=None):
-        """The rectangle (map units) around the pixels that hold values, inside the scan rectangle `full`. Pixels count when the map measured them
-        and, if arrays (layers) are given, when any of them is finite there. A few stray pixels far from the rest are ignored. Falls back to `full`."""
+        """The rectangle (map units) around the main body of the pixels that hold values, inside the scan rectangle `full`. Pixels count when the map
+        measured them and, if arrays (layers) are given, when any of them is finite there. Thin lines far to one side are left out (self.crop_note
+        says how many pixels that is). Falls back to `full`."""
+        self.crop_note = ""
         try:
             ok = np.asarray(self.s.map.valid, bool).copy()
             if arrays:
@@ -28090,12 +28125,13 @@ class MainWindow(W.QMainWindow):
                         fin |= np.isfinite(a)
                 ok &= fin
             ny, nx = ok.shape
-            colc, rowc = ok.sum(axis=0), ok.sum(axis=1)
-            cols = np.where(colc >= max(2, 0.005 * ny))[0]
-            rows = np.where(rowc >= max(2, 0.005 * nx))[0]
-            if not rows.size or not cols.size:
+            bb = vc.data_bbox(ok)
+            if bb is None:
                 return full
-            i0, i1, j0, j1 = rows.min(), rows.max() + 1, cols.min(), cols.max() + 1
+            i0, i1, j0, j1, outside = bb
+            if outside > 0.01 * max(int(ok.sum()), 1):
+                self.crop_note = (f"{outside:,} pixels ({100.0 * outside / max(int(ok.sum()), 1):.1f} %) lie far to the side of the main part of the map "
+                                  "(lines set apart from the rest) and are left out of this view")
             return QtCore.QRectF(full.left() + full.width() * j0 / nx, full.top() + full.height() * i0 / ny,
                                  full.width() * (j1 - j0) / nx, full.height() * (i1 - i0) / ny)
         except Exception:
