@@ -5456,7 +5456,7 @@ def _quantified_wt(sess, mask, elements):
     return out if len(out) >= 3 else None
 
 
-def identify_minerals(sess, candidates, min_px=6, floor=1.0, progress=None, max_small_share=0.15):
+def identify_minerals(sess, candidates, min_px=6, floor=1.0, progress=None, max_small_share=0.15, all_by_rules=False):
     """Propose the minerals of a map from the ticked library minerals.
     Step 1, the small phases (accessory, ore and oxide minerals): each one is found with its high and low rules and its own automatic cutoffs,
     most distinctive first, and a phase that would cover more than max_small_share of the map is left to step 2.
@@ -5471,8 +5471,8 @@ def identify_minerals(sess, candidates, min_px=6, floor=1.0, progress=None, max_
     nvalid = max(int(valid.sum()), 1)
     props, notes = [], []
     cands = [n for n in candidates if n in MINERAL_LIB]
-    small = [n for n in cands if MINERAL_LIB[n]["group"] in SMALL_PHASE_GROUPS]
-    matrix = [n for n in cands if MINERAL_LIB[n]["group"] not in SMALL_PHASE_GROUPS]
+    small = [n for n in cands if all_by_rules or MINERAL_LIB[n]["group"] in SMALL_PHASE_GROUPS]
+    matrix = [] if all_by_rules else [n for n in cands if MINERAL_LIB[n]["group"] not in SMALL_PHASE_GROUPS]
     order = [n for n in MINERAL_RECIPES if n in small]
     claimed = np.zeros(valid.shape, bool)
     for i, n in enumerate(order):
@@ -27853,11 +27853,14 @@ class MainWindow(W.QMainWindow):
         self.min_alpha.valueChanged.connect(lambda _v: self.refresh_overlays())
         r.addWidget(self.min_alpha, 1)
         dv.addLayout(r)
-        iv.addWidget(self._find_group(dispw))
-        iv.addWidget(self._result_bar())
+        iv.addWidget(self._identify_group())
         self.sep_group = self._separate_group()
         iv.addWidget(self._minerals_list_group())
         iv.addWidget(self.sep_group)
+        self.manual_fold = Fold("Manual tools: find pixels yourself (click a grain, recipe, threshold, rules, biplot, draw, find inclusions)")
+        self.manual_fold.add(self._find_group(dispw))
+        self.manual_fold.add(self._result_bar())
+        iv.addWidget(self.manual_fold)
         iv.addStretch(1)
         sa = self.min_scroll = W.QScrollArea()
         sa.setWidgetResizable(True)
@@ -27867,8 +27870,241 @@ class MainWindow(W.QMainWindow):
         self.method_changed(self.method_box.currentIndex())
         return outer
 
+    # ------------------------------------------------------------ identify the minerals (the guided path)
+    IDENT_TIP = ("Tick the minerals you expect. The program looks for the small ones (zircon, monazite, apatite, oxides) by their element rules "
+                 "and groups everything else by composition, then names each group from your ticked list. You check the names before anything is saved")
+
+    def _identify_group(self):
+        g = W.QGroupBox("1. What is in the map?")
+        v = W.QVBoxLayout(g)
+        st = QtCore.QSettings("LASS", "VitProcessor")
+        self.ident_props = []
+        r = W.QHBoxLayout()
+        self.mode_one = W.QRadioButton("One mineral or material")
+        self.mode_many = W.QRadioButton("Several minerals")
+        self.mode_one.setToolTip("A zircon mount, a carbonate, a fossil, or any single host, with or without inclusions")
+        self.mode_many.setToolTip("A thin section, a mixed mount, or a few minerals that ended up together")
+        (self.mode_one if str(st.value("min_mode", "many")) == "one" else self.mode_many).setChecked(True)
+        r.addWidget(self.mode_one)
+        r.addWidget(self.mode_many)
+        r.addStretch(1)
+        v.addLayout(r)
+        self.mode_hint = W.QLabel()
+        self.mode_hint.setWordWrap(True)
+        self.mode_hint.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Preferred)
+        v.addWidget(self.mode_hint)
+        self.cand_search = W.QLineEdit()
+        self.cand_search.setPlaceholderText("Search the library (name or group)")
+        self.cand_search.textChanged.connect(self._ident_filter)
+        v.addWidget(self.cand_search)
+        self.cand_tree = W.QTreeWidget()
+        self.cand_tree.setHeaderHidden(True)
+        self.cand_tree.setMinimumHeight(150)
+        self.cand_tree.setMaximumHeight(240)
+        groups = {}
+        for n, rec in MINERAL_LIB.items():
+            groups.setdefault(rec["group"], []).append(n)
+        for gname, names in groups.items():
+            top = W.QTreeWidgetItem(self.cand_tree, [gname])
+            top.setFlags(top.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsAutoTristate)
+            top.setCheckState(0, UNCHECKED)
+            for n in sorted(names):
+                it = W.QTreeWidgetItem(top, [n])
+                it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                it.setCheckState(0, CHECKED if n in DEFAULT_TICKED else UNCHECKED)
+                it.setToolTip(0, f"{MINERAL_LIB[n]['formula']}")
+            top.setExpanded(gname in ("Accessory",))
+        self.cand_tree.itemChanged.connect(self._ident_changed)
+        v.addWidget(self.cand_tree)
+        r = W.QHBoxLayout()
+        self.ident_btn = W.QPushButton("Identify")
+        self.ident_btn.setToolTip(self.IDENT_TIP)
+        self.ident_btn.clicked.connect(safe(self.identify_run))
+        r.addWidget(self.ident_btn)
+        r.addStretch(1)
+        v.addLayout(r)
+        self.ident_status = W.QLabel("")
+        self.ident_status.setWordWrap(True)
+        self.ident_status.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Preferred)
+        v.addWidget(self.ident_status)
+        self.ident_table = W.QTableWidget(0, 5)
+        self.ident_table.setHorizontalHeaderLabels(["Save", "Name (change it if wrong)", "Pixels", "Found by", "Fit"])
+        self.ident_table.verticalHeader().setVisible(False)
+        self.ident_table.horizontalHeader().setStretchLastSection(True)
+        self.ident_table.setMinimumHeight(110)
+        self.ident_table.setMaximumHeight(220)
+        self.ident_table.setColumnWidth(1, 170)
+        self.ident_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.ident_table.itemSelectionChanged.connect(self._ident_preview)
+        v.addWidget(self.ident_table)
+        r = W.QHBoxLayout()
+        b = W.QPushButton("Save ticked as minerals")
+        b.setToolTip("Adds each ticked row to the Minerals list below. Rows with the same name are merged")
+        b.clicked.connect(safe(self.identify_save))
+        r.addWidget(b)
+        self.ident_incl_btn = W.QPushButton("Look for inclusions inside it...")
+        self.ident_incl_btn.setToolTip("Opens the manual Find inclusions tool with the chosen mineral as the host")
+        self.ident_incl_btn.clicked.connect(safe(self.identify_to_inclusions))
+        r.addWidget(self.ident_incl_btn)
+        r.addStretch(1)
+        v.addLayout(r)
+        self.mode_one.toggled.connect(self._ident_mode)
+        self._ident_mode()
+        return g
+
+    def _ident_mode(self, *_):
+        one = self.mode_one.isChecked()
+        QtCore.QSettings("LASS", "VitProcessor").setValue("min_mode", "one" if one else "many")
+        self.mode_hint.setText("Tick the one mineral or material that fills the map. It is found by its element rules, then you can look for "
+                               "inclusions inside it and separate its grains." if one else
+                               "Tick every mineral you expect, as many as you like. Extra ticks cost little, because a mineral that is not "
+                               "there is simply not proposed.")
+        self.ident_incl_btn.setVisible(one)
+        if one:
+            ticked = self._ident_ticked()
+            for n in ticked[1:]:
+                self._ident_set(n, False)
+
+    def _ident_items(self):
+        for i in range(self.cand_tree.topLevelItemCount()):
+            top = self.cand_tree.topLevelItem(i)
+            for j in range(top.childCount()):
+                yield top.child(j)
+
+    def _ident_ticked(self):
+        return [it.text(0) for it in self._ident_items() if it.checkState(0) == CHECKED]
+
+    def _ident_set(self, name, on):
+        self.cand_tree.blockSignals(True)
+        for it in self._ident_items():
+            if it.text(0) == name:
+                it.setCheckState(0, CHECKED if on else UNCHECKED)
+        self.cand_tree.blockSignals(False)
+
+    def _ident_changed(self, item, _col=0):
+        if self.mode_one.isChecked() and item.parent() is not None and item.checkState(0) == CHECKED:
+            for n in self._ident_ticked():
+                if n != item.text(0):
+                    self._ident_set(n, False)
+
+    def _ident_filter(self, text):
+        t = text.strip().lower()
+        for i in range(self.cand_tree.topLevelItemCount()):
+            top = self.cand_tree.topLevelItem(i)
+            anyv = False
+            for j in range(top.childCount()):
+                ch = top.child(j)
+                hide = bool(t) and t not in ch.text(0).lower() and t not in top.text(0).lower()
+                ch.setHidden(hide)
+                anyv = anyv or not hide
+            top.setHidden(not anyv)
+            if t and anyv:
+                top.setExpanded(True)
+
+    def identify_run(self):
+        s = self.s
+        if not s.map:
+            raise ValueError("Build a map first")
+        names = self._ident_ticked()
+        if not names:
+            raise ValueError("Tick at least one mineral")
+        one = self.mode_one.isChecked()
+        dlg = W.QProgressDialog("Identifying minerals...", "", 0, 100, self)
+        dlg.setCancelButton(None)
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.show()
+
+        def prog(text, pct):
+            dlg.setLabelText(text)
+            dlg.setValue(int(pct))
+            W.QApplication.processEvents()
+        try:
+            props, notes = vc.identify_minerals(s, names, progress=prog, max_small_share=1.0 if one else 0.15, all_by_rules=one)
+        finally:
+            dlg.close()
+        self.ident_props = props
+        self._ident_fill(props)
+        msg = (f"{len(props)} proposed. " if props else "Nothing found. ") + ("  ".join(notes) if notes else "")
+        self.ident_status.setText(msg)
+        self.statusBar().showMessage(msg)
+
+    def _ident_fill(self, props):
+        t = self.ident_table
+        t.blockSignals(True)
+        t.setRowCount(len(props))
+        total = max(int(self.s.map.valid.sum()), 1)
+        lib = sorted(MINERAL_LIB)
+        for r, p in enumerate(props):
+            it = W.QTableWidgetItem()
+            it.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            it.setCheckState(CHECKED if not p["name"].startswith("Unknown") else UNCHECKED)
+            t.setItem(r, 0, it)
+            cb = W.QComboBox()
+            cb.setEditable(True)
+            opts = [p["name"]] + [a[0] for a in p["alts"] if a[0] != p["name"]] + [n for n in lib if n != p["name"] and n not in [a[0] for a in p["alts"]]]
+            cb.addItems(opts)
+            cb.setCurrentIndex(0)
+            if p["alts"]:
+                cb.setToolTip("Next best: " + "; ".join(f"{a[0]} ({a[1]:.2f}, {a[2]})" for a in p["alts"][:3]))
+            t.setCellWidget(r, 1, cb)
+            for c, txt in ((2, f"{p['n']:,}  ({100 * p['n'] / total:.1f} %)"), (3, ("rules: " if p["how"] == "rules" else "grouping: ") + p["text"]),
+                           (4, f"{p['score']:.2f}")):
+                ti = W.QTableWidgetItem(txt)
+                ti.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                t.setItem(r, c, ti)
+        t.blockSignals(False)
+        t.resizeColumnToContents(2)
+        if props:
+            t.selectRow(0)
+
+    def _ident_preview(self):
+        rows = sorted({i.row() for i in self.ident_table.selectedIndexes()})
+        if not rows or not self.ident_props:
+            return
+        m = np.zeros(self.s.map.valid.shape, bool)
+        for r in rows:
+            if r < len(self.ident_props):
+                m |= self.ident_props[r]["mask"]
+        self.set_preview(m)
+
+    def identify_save(self):
+        t = self.ident_table
+        saved = []
+        merged = {}
+        for r in range(t.rowCount()):
+            if t.item(r, 0).checkState() != CHECKED:
+                continue
+            nm = t.cellWidget(r, 1).currentText().strip()
+            if not nm:
+                raise ValueError(f"Row {r + 1} has no name")
+            merged[nm] = merged.get(nm, np.zeros(self.s.map.valid.shape, bool)) | self.ident_props[r]["mask"]
+        if not merged:
+            raise ValueError("Tick at least one row to save")
+        for nm, m in merged.items():
+            if nm in self.s.phases:
+                m = m | self.s.phases[nm].mask
+            self.s.set_phase(nm, m & self.s.map.valid, color=MINERAL_COLORS.get(nm))
+            saved.append(nm)
+        keep = [p for r, p in enumerate(self.ident_props) if t.item(r, 0).checkState() != CHECKED]
+        self.ident_props = keep
+        self._ident_fill(keep)
+        self.set_preview(None)
+        self.refresh_phases()
+        self.statusBar().showMessage("Saved: " + ", ".join(saved))
+        self.ident_status.setText("Saved: " + ", ".join(saved) + f".  Unassigned: {int(self.s.unassigned().sum()):,} px")
+
+    def identify_to_inclusions(self):
+        names = [n for n in self.s.phases]
+        if not names:
+            raise ValueError("Save the mineral first")
+        self.manual_fold.set_open(True)
+        i = self.method_box.findData("incl")
+        if i >= 0:
+            self.method_box.setCurrentIndex(i)
+
     def _minerals_list_group(self):
-        g = W.QGroupBox("3. Minerals")
+        g = W.QGroupBox("2. Minerals")
         v = W.QVBoxLayout(g)
         self.ph_table = W.QTableWidget(0, 8)
         self.ph_table.setHorizontalHeaderLabels(["Show", "Fill / outline", "Name", "Pixels", "Area mm2", "Mean", "Median", "Ratio of sums"])
@@ -27936,7 +28172,7 @@ class MainWindow(W.QMainWindow):
         self.grains_table_fill()
 
     def _find_group(self, dispw=None):
-        g = W.QGroupBox("1. Find pixels")
+        g = W.QGroupBox("Find pixels")
         v = W.QVBoxLayout(g)
         if dispw is not None:
             v.addWidget(dispw)
@@ -28018,7 +28254,7 @@ class MainWindow(W.QMainWindow):
         return w
 
     def _result_bar(self):
-        g = W.QGroupBox("2. Refine, combine, save mineral")
+        g = W.QGroupBox("Refine, combine, save mineral")
         v = W.QVBoxLayout(g)
         v.setContentsMargins(6, 4, 6, 6)
 
