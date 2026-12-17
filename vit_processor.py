@@ -5463,10 +5463,10 @@ def _quantified_wt(sess, mask, elements):
     return out if len(out) >= 3 else None
 
 
-def identify_minerals(sess, candidates, min_px=6, floor=1.0, progress=None, max_small_share=0.15, all_by_rules=False):
+def identify_minerals(sess, candidates, min_px=6, floor=1.0, progress=None, max_small_share=1.0, all_by_rules=False):
     """Propose the minerals of a map from the ticked library minerals.
     Step 1, the small phases (accessory, ore and oxide minerals): each one is found with its high and low rules and its own automatic cutoffs,
-    most distinctive first, and a phase that would cover more than max_small_share of the map is left to step 2.
+    most distinctive first, and a phase is never dropped for being large: the map decides its size.
     Step 2, the rest of the pixels: grouped by their composition and each group named from the ticked rock-forming minerals.
     Pixels already in a saved mineral are left alone. Returns (proposals, notes). A proposal is a dict: name, mask, n, how, score, alts, text."""
     say = progress or (lambda *_: None)
@@ -28044,7 +28044,7 @@ class MainWindow(W.QMainWindow):
             dlg.setValue(int(pct))
             W.QApplication.processEvents()
         try:
-            props, notes = vc.identify_minerals(s, names, progress=prog, max_small_share=1.0 if one else 0.15, all_by_rules=one)
+            props, notes = vc.identify_minerals(s, names, progress=prog, all_by_rules=one)
         finally:
             dlg.close()
         self.ident_props = props
