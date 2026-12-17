@@ -17718,13 +17718,40 @@ class GalleryDialog(W.QDialog):
         self._timer = QtCore.QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._tighten)
+        self._regrid = QtCore.QTimer(self)
+        self._regrid.setSingleShot(True)
+        self._regrid.timeout.connect(self._maybe_regrid)
         b.clicked.connect(self.render)
         self.pick.elem_edit.returnPressed.connect(self.render)
+
+    def _best_cols(self, n):
+        """The number of columns that makes the maps largest: every grid from one column to one row is tried against the window and the
+        map's shape (colour bar and gaps included), and the one with the biggest tile wins."""
+        rect = self.main.view.rect
+        A = max(rect.width(), 1e-9) / max(rect.height(), 1e-9)
+        Wd, Ht = max(self.glw.width(), 100), max(self.glw.height(), 100)
+        bar = 78 if self.g_bar.isChecked() else 6
+        best, best_area = 1, -1.0
+        for c in range(1, n + 1):
+            r = int(np.ceil(n / c))
+            cw, ch = Wd / c - bar, Ht / r
+            if cw <= 0 or ch <= 0:
+                continue
+            w = min(cw, ch * A)
+            if w * (w / A) > best_area:
+                best, best_area = c, w * (w / A)
+        return best
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
         if self._pairs:
             self._timer.start(150)
+            self._regrid.start(300)
+
+    def _maybe_regrid(self):
+        """After a resize, redraw with a different number of columns if another grid now fits the window better."""
+        if self._pairs and self._best_cols(len(self._pairs)) != getattr(self, "_cols", None):
+            self.render()
 
     def _tighten(self):
         """Size each map cell to the picture drawn in it and put the colour bar right against it, so neither floats at the far edge of a
@@ -17766,7 +17793,7 @@ class GalleryDialog(W.QDialog):
         if not specs:
             return
         n = len(specs)
-        cols = int(np.ceil(np.sqrt(n * 1.4)))
+        cols = self._cols = self._best_cols(n)
         lut = get_lut(m.cmap_box.currentText(), m.rev_chk.isChecked())
         st = bg_style(m.bg_box.currentText())
         self.glw.setBackground(st["live"])
