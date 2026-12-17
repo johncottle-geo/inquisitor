@@ -428,6 +428,22 @@ RAW_SHOT_OFFSETS = (-1, 0, 1, 2, 3, 4, 5, 6, 7)
 RAW_SHOT_KERNEL = (0.038, 1.388, 0.650, 0.717, 0.737, 0.690, 0.509, 0.047, 0.011)
 
 
+def raw_shot_weights(block_acq):
+    """(block offsets, weights) of RAW_SHOT_KERNEL for integ files whose blocks are `block_acq` acquisitions long. The kernel was fitted on files with
+    8-acquisition blocks, so each of its bins covers 8 acquisitions starting at 8 * offset. Runs with other block lengths (4 at 500 Hz, for example)
+    get the same shape re-binned to their blocks, and the same total weight. For 8-acquisition blocks this returns RAW_SHOT_KERNEL unchanged."""
+    B = max(int(round(block_acq)), 1)
+    ks = np.arange(-int(np.ceil(8.0 / B)), 40)
+    w = np.zeros(len(ks))
+    for m, wm in zip(RAW_SHOT_OFFSETS, RAW_SHOT_KERNEL):
+        a0, a1 = 8 * m, 8 * m + 8
+        for i, k in enumerate(ks):
+            ov = max(0, min(a1, B * (k + 1)) - max(a0, B * k))
+            w[i] += wm / 8.0 * ov
+    keep = w > 0
+    return ks[keep], w[keep]
+
+
 def _natural_member_key(s):
     return _natural_key(s)
 
@@ -744,16 +760,18 @@ class RawVitesseSource:
             return np.zeros((0, 3 + nl)), run["labels"]
         j = np.searchsorted(acq, E, side="left")
         nb = np.diff(j)
-        acq_ext = np.append(acq, acq[-1] + 8)
+        acq_ext = np.append(acq, acq[-1] + (int(np.median(np.diff(acq))) if len(acq) > 1 else 8))
         t_ms = acq_ext[np.minimum(j[1:], len(acq))] * run["period_ns"] * 1e-6
         # the counts of a cycle: for each of its shots, the blocks from the one that starts at or after the shot (plus transit time) onward,
         # weighted with the weights measured against NuQuant (RAW_SHOT_KERNEL)
-        dt_blk = (float(np.median(np.diff(P))) if ns > 1 else 39.0) / 8.0                      # the length of a shot in blocks
-        kern = np.array(RAW_SHOT_KERNEL) * (dt_blk / sum(RAW_SHOT_KERNEL))                     # the weights add up to the length of a shot
+        blk_acq = float(np.median(np.diff(acq))) if len(acq) > 1 else 8.0                      # acquisitions per block (8 at 1 kHz, 4 in some 500 Hz runs)
+        dt_blk = (float(np.median(np.diff(P))) if ns > 1 else 39.0) / blk_acq                  # the length of a shot in blocks
+        offs, kern = raw_shot_weights(blk_acq)
+        kern = kern * (dt_blk / kern.sum())                                                    # the weights add up to the length of a shot
         c0 = np.searchsorted(acq, P + T, side="left")
         shot = np.zeros((ns, Y.shape[1]))
-        for m, w in zip(RAW_SHOT_OFFSETS, kern):
-            idx = np.clip(c0 + m, 0, len(acq) - 1)
+        for m, w in zip(offs, kern):
+            idx = np.clip(c0 + int(m), 0, len(acq) - 1)
             shot += w * Y[idx]
         first = np.arange(nrows) * spc
         counts = np.add.reduceat(shot[:nrows * spc if nrows * spc <= ns else ns], first, axis=0)
@@ -761,7 +779,7 @@ class RawVitesseSource:
         # NuQuant divides by the nominal length of the cycle (its shots times the shot spacing), not by the 24 or 25 whole blocks
         # between the time labels. Dividing by the labels leaves a 2 percent saw-tooth on high-count signals, this does not.
         nsh = np.minimum(spc, ns - first)
-        dur_s = np.where(nb > 0, nsh * (dt_blk * 8.0) * run["period_ns"] * 1e-9, np.nan)
+        dur_s = np.where(nb > 0, nsh * (dt_blk * blk_acq) * run["period_ns"] * 1e-9, np.nan)
         cps = counts / run["sia"] / dur_s[:, None]
         cps[~np.isfinite(cps)] = 0.0
         if self.subtract_blank:
@@ -19506,9 +19524,13 @@ class QuantPanel(W.QWidget):
         b1.clicked.connect(self.review)
         b2.clicked.connect(self.recovery)
         b3.clicked.connect(self.open_offsets)
+        b4 = W.QPushButton("Open trace QA/QC window")
+        b4.setToolTip("Interrogate the standards: matrix of offsets, profile per material, found against accepted, and the lines behind each channel")
+        b4.clicked.connect(self.open_trace_qa)
         r2.addWidget(b1)
         r2.addWidget(b2)
         r2.addWidget(b3)
+        r2.addWidget(b4)
         rl.addLayout(r2)
         self.rev_note = NoteLabel("")
         self.rev_note.setWordWrap(True)
@@ -19804,6 +19826,20 @@ class QuantPanel(W.QWidget):
         self.s.invalidate()
         self.review()
         self.win.refresh_display()
+
+    @safe
+    def open_trace_qa(self):
+        self.collect_trace()
+        ws = getattr(self.win, "calib_ws", None)
+        if ws is not None:
+            ws.show_page(ws.tqa)
+            return
+        d = getattr(self, "tqa", None)
+        if d is None or not d.isVisible():
+            d = self.tqa = TraceQADialog(self.win)
+        d.refresh()
+        d.show()
+        d.raise_()
 
     @safe
     def open_offsets(self):
@@ -20284,6 +20320,10 @@ class QuantPanel(W.QWidget):
     @safe
     def open_qa(self):
         self.collect_upb()
+        ws = getattr(self.win, "calib_ws", None)
+        if ws is not None:
+            ws.show_page(ws.uqa)
+            return
         if self.qa is None or not self.qa.isVisible():
             self.qa = QADialog(self.win)
         self.qa.refresh()
@@ -20676,6 +20716,328 @@ class QADialog(W.QDialog):
         t_sum.to_csv(os.path.join(d, "upb_qaqc_dates_summary.csv"), index=False)
         lines.to_csv(os.path.join(d, "upb_qaqc_full_lines.csv"), index=False)       # with ratios, for reference
         summ.to_csv(os.path.join(d, "upb_qaqc_full_summary.csv"), index=False)
+
+
+def trace_qa_args(sess):
+    """Channels, method and internal standard the trace element quantification uses: the same rule the review section follows."""
+    cfg = sess.quant
+    is_ = ""
+    for mq in (cfg.minerals or {}).values():
+        if mq.method == "internal" and mq.internal:
+            is_ = mq.internal[0][0]
+            break
+    labs = [l for l in cfg.channels if l in sess.labels and l != is_]
+    return labs, ("internal" if is_ else "onepoint"), is_
+
+
+class TraceQADialog(W.QDialog):
+    """QA/QC of the trace element concentrations: the standards quantified as unknowns, then interrogated. Matrix of offsets (click a cell),
+    profile of one material across the masses, found against accepted, and the lines behind one channel with a say on each."""
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.setWindowTitle("Trace element QA/QC")
+        self.resize(1150, 780)
+        self.df = pd.DataFrame()
+        self.acc = {}
+        v = W.QVBoxLayout(self)
+        r = W.QHBoxLayout()
+        b = W.QPushButton("Refresh")
+        b.clicked.connect(self.refresh)
+        bs = W.QPushButton("Save table as CSV...")
+        bs.clicked.connect(self.save_csv)
+        r.addWidget(b)
+        r.addWidget(bs)
+        self.held = W.QComboBox()
+        self.held.addItems(["Held out (honest)", "In calibration"])
+        self.band = _spin(1, 100, 10.0, 0, 5, " %")
+        self.band.setToolTip("Offsets inside this band are shown as good")
+        for lab, w in (("Calibration", self.held), ("Good within", self.band)):
+            r.addWidget(W.QLabel(lab))
+            r.addWidget(w)
+        r.addStretch(1)
+        v.addLayout(r)
+        self.score = NoteLabel("")
+        self.score.setWordWrap(True)
+        v.addWidget(self.score)
+        self.tabs = W.QTabWidget()
+        v.addWidget(self.tabs, 1)
+        self.mat = W.QTableWidget(0, 0)
+        self.mat.setEditTriggers(W.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.mat.cellClicked.connect(self._cell)
+        mh = W.QWidget()
+        ml = W.QVBoxLayout(mh)
+        ml.setContentsMargins(0, 0, 0, 0)
+        ml.addWidget(NoteLabel("Offset of each element from its accepted value, in percent (0 is perfect). Click a cell to open that element and "
+                               "material on the Lines tab."))
+        ml.addWidget(self.mat, 1)
+        self.prof = AutoPlot()
+        self.prof.showGrid(x=True, y=True, alpha=0.2)
+        ph = W.QWidget()
+        pl = W.QVBoxLayout(ph)
+        pl.setContentsMargins(0, 0, 0, 0)
+        pr = W.QHBoxLayout()
+        self.p_rm = W.QComboBox()
+        self.p_rm.currentIndexChanged.connect(lambda _i: self._profile())
+        pr.addWidget(W.QLabel("Material"))
+        pr.addWidget(self.p_rm)
+        pr.addStretch(1)
+        pl.addLayout(pr)
+        pl.addWidget(self.prof, 1)
+        self.fa = AutoPlot()
+        self.fa.showGrid(x=True, y=True, alpha=0.2)
+        self.lines_host = self._lines_build()
+        for w, n in ((mh, "Matrix"), (ph, "Profile"), (self.fa, "Found vs accepted"), (self.lines_host, "Lines")):
+            self.tabs.addTab(w, n)
+        self.held.currentIndexChanged.connect(lambda _i: self.refresh())
+        self.band.valueChanged.connect(lambda _v: self._draw())
+
+    # ---- data
+    def refresh(self):
+        s = self.win.s
+        W.QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            labs, meth, is_ = trace_qa_args(s)
+            if not labs or not s.standards:
+                self.df = pd.DataFrame()
+                self.score.setText("Set up the trace element channels on the Quantify page first, and give the reference materials accepted values.")
+                self._draw()
+                return
+            self.args = (labs, meth, is_)
+            self.df = vc.trace_offsets(s, labs, meth, is_, s.quant.rms or None, held_out=self.held.currentIndex() == 0)
+            self.acc = {}
+            for rm in set(self.df.rm):
+                tab = s.rm_table.get(rm) or {}
+                for ch in labs:
+                    x = tab.get(vc.element_of(ch))
+                    if isinstance(x, (int, float, np.floating)) and np.isfinite(x) and x > 0:
+                        self.acc[(rm, ch)] = float(x)
+            try:
+                sc, _t = vc.trace_score(s)
+            except Exception:
+                sc = None
+            self.score.setText(("Overall score %.1f %% (root mean square of bias and scatter, standards held out where another of their kind exists). " % sc if sc is not None else "")
+                               + f"{len(set(self.df.rm))} reference materials, {len(set(self.df.channel))} channels"
+                               + (f", internal standard {is_}." if is_ else ", external calibration."))
+            cur = self.p_rm.currentText()
+            self.p_rm.blockSignals(True)
+            self.p_rm.clear()
+            self.p_rm.addItems(sorted(set(self.df.rm)))
+            if cur:
+                self.p_rm.setCurrentText(cur)
+            self.p_rm.blockSignals(False)
+            self.lc_ch.blockSignals(True)
+            cc = self.lc_ch.currentText()
+            self.lc_ch.clear()
+            self.lc_ch.addItems(labs)
+            if cc in labs:
+                self.lc_ch.setCurrentText(cc)
+            self.lc_ch.blockSignals(False)
+            self._draw()
+        except Exception as e:
+            self.score.setText(f"Could not compute the QA/QC: {e}")
+        finally:
+            W.QApplication.restoreOverrideCursor()
+
+    def _draw(self):
+        self._matrix()
+        self._profile()
+        self._found()
+        self._lines()
+
+    def _matrix(self):
+        t, df = self.mat, self.df
+        t.clear()
+        if not len(df):
+            t.setRowCount(0)
+            t.setColumnCount(0)
+            return
+        chs = sorted(set(df.channel), key=_mass_key_ui)
+        rms = sorted(set(df.rm))
+        t.setRowCount(len(chs))
+        t.setColumnCount(len(rms))
+        t.setHorizontalHeaderLabels(rms)
+        t.setVerticalHeaderLabels(chs)
+        band = self.band.value()
+        idx = {(r.rm, r.channel): r for r in df.itertuples()}
+        for i, ch in enumerate(chs):
+            for j, rm in enumerate(rms):
+                r = idx.get((rm, ch))
+                if r is None:
+                    continue
+                it = W.QTableWidgetItem(f"{r.offset_pct:+.1f}")
+                a = abs(r.offset_pct)
+                col = "#d6efdc" if a <= band else ("#fbe9c6" if a <= 2 * band else "#f4cfcb")
+                it.setBackground(QtGui.QColor(col))
+                it.setForeground(QtGui.QColor("#000000"))
+                it.setToolTip(f"{ch} in {rm}: {r.offset_pct:+.1f} % from accepted, scatter {r.spread_pct:.1f} % over {int(r.lines)} lines")
+                it.setData(Qt.ItemDataRole.UserRole, (rm, ch))
+                t.setItem(i, j, it)
+        t.resizeColumnsToContents()
+
+    def _cell(self, i, j):
+        it = self.mat.item(i, j)
+        d = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+        if d:
+            self.lc_ch.setCurrentText(d[1])
+            self.lc_rm = d[0]
+            self._lines()
+            self.tabs.setCurrentIndex(3)
+
+    def _profile(self):
+        p, df = self.prof, self.df
+        p.clear()
+        p.setLabel("left", "offset from accepted (%)")
+        p.setLabel("bottom", "element, in mass order")
+        rm = self.p_rm.currentText()
+        d = df[df.rm == rm] if len(df) else df
+        if not len(d):
+            return
+        d = d.assign(_k=[_mass_key_ui(c) for c in d.channel]).sort_values("_k")
+        x = np.arange(len(d), dtype=float)
+        y = d.offset_pct.to_numpy(float)
+        e = np.nan_to_num(d.se2_pct.to_numpy(float), nan=0.0)
+        b = self.band.value()
+        p.addItem(pg.LinearRegionItem([-b, b], orientation="horizontal", movable=False, brush=pg.mkBrush(60, 160, 90, 40), pen=pg.mkPen(None)))
+        p.addLine(y=0, pen=pg.mkPen("k", width=1))
+        ok = np.abs(y) <= b
+        p.addItem(pg.ErrorBarItem(x=x, y=y, height=2 * e, beam=0.2, pen=pg.mkPen("#666666")))
+        for sel, col in ((ok, "#2e8b57"), (~ok, "#c0392b")):
+            if sel.any():
+                p.addItem(pg.ScatterPlotItem(x[sel], y[sel], size=9, pen=pg.mkPen(col), brush=pg.mkBrush(col)))
+        p.getAxis("bottom").setTicks([[(float(i), str(c)) for i, c in enumerate(d.channel)]])
+
+    def _found(self):
+        p, df = self.fa, self.df
+        p.clear()
+        p.setLogMode(True, True)
+        p.setLabel("bottom", "accepted (ppm)")
+        p.setLabel("left", "found (ppm)")
+        if not len(df):
+            return
+        rms = sorted(set(df.rm))
+        lo, hi = np.inf, 0.0
+        for i, rm in enumerate(rms):
+            d = df[df.rm == rm]
+            xs = np.array([self.acc.get((rm, c), np.nan) for c in d.channel])
+            ys = xs * (1 + d.offset_pct.to_numpy(float) / 100)
+            ok = np.isfinite(xs) & np.isfinite(ys) & (xs > 0) & (ys > 0)
+            if ok.any():
+                col = pg.intColor(i, max(3, len(rms)))
+                p.addItem(pg.ScatterPlotItem(np.log10(xs[ok]), np.log10(ys[ok]), size=8, pen=pg.mkPen(col), brush=pg.mkBrush(col), name=rm))
+                lo, hi = min(lo, xs[ok].min()), max(hi, xs[ok].max())
+        if np.isfinite(lo) and hi > 0:
+            a, b = np.log10(lo) - 0.3, np.log10(hi) + 0.3
+            p.plot([10 ** a, 10 ** b], [10 ** a, 10 ** b], pen=pg.mkPen("k", width=1))      # a plot item takes raw values in log mode, a scatter item takes their log
+            bd = self.band.value() / 100
+            for f in (1 + bd, 1 - bd):
+                p.plot([10 ** a, 10 ** b], [f * 10 ** a, f * 10 ** b], pen=pg.mkPen("#888888", style=Qt.PenStyle.DashLine))
+        p.addLegend(offset=(10, 10))
+
+    # ---- lines of one channel
+    def _lines_build(self):
+        h = W.QWidget()
+        v = W.QVBoxLayout(h)
+        v.setContentsMargins(0, 0, 0, 0)
+        r = W.QHBoxLayout()
+        self.lc_ch = W.QComboBox()
+        self.lc_ch.currentIndexChanged.connect(lambda _i: self._lines())
+        self.lc_rm = ""
+        r.addWidget(W.QLabel("Channel"))
+        r.addWidget(self.lc_ch)
+        r.addStretch(1)
+        v.addLayout(r)
+        self.lc_note = NoteLabel("")
+        self.lc_note.setWordWrap(True)
+        v.addWidget(self.lc_note)
+        self.lc_plot = AutoPlot()
+        self.lc_plot.showGrid(x=True, y=True, alpha=0.2)
+        self.lc_plot.setMinimumHeight(260)
+        v.addWidget(self.lc_plot, 2)
+        self.lc_tab = W.QTableWidget(0, 6)
+        v.addWidget(self.lc_tab, 1)
+        return h
+
+    def _lines(self):
+        s = self.win.s
+        ch = self.lc_ch.currentText()
+        p = self.lc_plot
+        p.clear()
+        if not ch or not hasattr(self, "args"):
+            return
+        _labs, _m, is_ = self.args
+        try:
+            rows, notes, curve = vc.quant_review(s, ch, is_)
+        except Exception as e:
+            self.lc_note.setText(f"Could not read the lines of {ch}: {e}")
+            return
+        self.lc_note.setText(f"{ch}" + (f" / {is_}" if is_ else " (cps per ppm)") + ". " + " ".join(notes)
+                             + " Points are the sensitivity found on each standard line, the curve is the drift fit. Hollow points are left out.")
+        p.setLabel("left", "relative sensitivity" if is_ else "cps per ppm")
+        p.setLabel("bottom", "minutes into the session")
+        t0 = min((r["time"] for r in rows if np.isfinite(r["time"])), default=0.0)
+        rmn = sorted({r["rm"] for r in rows})
+        for i, rm in enumerate(rmn):
+            col = pg.intColor(i, max(3, len(rmn)))
+            big = 12 if rm == self.lc_rm else 8
+            for st, filled in (("used", True), ("rejected", False)):
+                pts = [r for r in rows if r["rm"] == rm and r["status"] == st and np.isfinite(r["value"])]
+                if pts:
+                    p.addItem(pg.ScatterPlotItem([(r["time"] - t0) / 60 for r in pts], [r["value"] for r in pts], size=big,
+                                                 pen=pg.mkPen(col, width=2), brush=pg.mkBrush(col) if filled else pg.mkBrush(None)))
+        if curve is not None and rows:
+            tt = np.linspace(min(r["time"] for r in rows), max(r["time"] for r in rows), 80)
+            try:
+                p.plot((tt - t0) / 60, curve(tt), pen=pg.mkPen("k", width=2))
+            except Exception:
+                pass
+        tb = self.lc_tab
+        tb.setSortingEnabled(False)
+        tb.setHorizontalHeaderLabels(["Line", "RM", "Value", "Residual %", "Status", "Your choice"])
+        tb.setRowCount(len(rows))
+        ov = s.quant.line_override
+        for k, row in enumerate(sorted(rows, key=lambda x: x["time"])):
+            vals = [row["name"], row["rm"], row["value"], row.get("residual_pct", np.nan),
+                    row["status"] + (f": {row['reason']}" if row["reason"] else "")]
+            for c, x in enumerate(vals):
+                it = NumItem(x)
+                if c == 4:
+                    it.setForeground(QtGui.QColor(STATUS_COL.get(row["status"], "#000000")))
+                tb.setItem(k, c, it)
+            cb = W.QComboBox()
+            cb.addItems(["auto", "use", "skip"])
+            cb.setCurrentText({True: "use", False: "skip"}.get(ov.get(row["member"]), "auto"))
+            cb.setEnabled(bool(row["status"] != "off" and np.isfinite(row["value"])))
+            cb.currentTextChanged.connect(lambda txt, m=row["member"]: self._override(m, txt))
+            tb.setCellWidget(k, 5, cb)
+        tb.resizeColumnsToContents()
+
+    def _override(self, member, txt):
+        ov = self.win.s.quant.line_override
+        if txt == "auto":
+            ov.pop(member, None)
+        else:
+            ov[member] = txt == "use"
+        self.win.s.invalidate()
+        self.refresh()
+        try:
+            self.win.refresh_display()
+        except Exception:
+            pass
+
+    def save_csv(self):
+        if not len(self.df):
+            return
+        d = self.df.copy()
+        d["accepted_ppm"] = [self.acc.get((r, c), np.nan) for r, c in zip(d.rm, d.channel)]
+        p, _ = W.QFileDialog.getSaveFileName(self, "Save trace element QA/QC", "trace_element_qaqc.csv", "CSV (*.csv)")
+        if p:
+            d.to_csv(p, index=False)
+
+
+def _mass_key_ui(name):
+    return vc._mass_key(name)
 
 
 class OffsetDialog(W.QDialog):
@@ -22476,6 +22838,9 @@ class InterfPanel(W.QWidget):
         self.detail = None
         self._built = set()
         self._busy = False
+        self.verdicts = {}                    # rule id -> verdict of the last test on the standards (helps, hurts, mixed, ...)
+        self.quiet = False                    # True while the Calibrate page runs the optimiser: no pop-up, the page shows the result
+        self.last_workflow = None             # result of the last accuracy workflow
         v = W.QVBoxLayout(self)
         av = W.QVBoxLayout()                                               # everything below the line 'Advanced' lives here
         f = W.QFormLayout()
@@ -22562,8 +22927,7 @@ class InterfPanel(W.QWidget):
         self.status.setWordWrap(True)
         v.addWidget(self.status)
         self.rm_note = W.QLabel("")
-        self.rm_note.setWordWrap(True)
-        v.addWidget(self.rm_note)
+        self.rm_note.setWordWrap(True)                                       # shown on the Calibrate page (CalibratePage), not here
         self.rm_tab = W.QTableWidget(0, 6)
         self.rm_tab.setHorizontalHeaderLabels(["Reference material", "Lines", "Weak-signal bias, % (without corrections)", "206Pb/238U error, % (without)",
                                                 "204 cps (without)", "Tera-Wasserburg age error, % (without)"])
@@ -22573,7 +22937,6 @@ class InterfPanel(W.QWidget):
         self.rm_tab.setMinimumHeight(170)
         self.rm_tab.setToolTip("Your standards as they come out with the ticked corrections, and in brackets with none. Smaller is better. "
                                "Updates when you tick or untick. Uses the reference-material table of the Quantify page")
-        v.addWidget(self.rm_tab)
         self._rm_timer = QtCore.QTimer(self)
         self._rm_timer.setSingleShot(True)
         self._rm_timer.timeout.connect(lambda: self.update_rm_panel())
@@ -22897,13 +23260,14 @@ class InterfPanel(W.QWidget):
 
     def apply_layout(self):
         win = self.win
-        on = win.tab_name() == "Interferences"
+        ws = getattr(win, "calib_ws", None)
+        on = win.tab_name() == "Calibrate" and ws is not None
         if on:
             self._rm_later()
-            if win.plot_host.indexOf(self.plot_box) < 0:
-                win.plot_host.addWidget(self.plot_box)
+            if win.plot_host.indexOf(ws) < 0:
+                win.plot_host.addWidget(ws)
             win.plot_host.setVisible(True)
-            win.plot_host.setCurrentWidget(self.plot_box)
+            win.plot_host.setCurrentWidget(ws)
             tot = sum(win.vsplit.sizes())
             if tot > 50:
                 win.vsplit.setSizes([0, tot])                                   # only the plots here: the map is not needed
@@ -22950,6 +23314,9 @@ class InterfPanel(W.QWidget):
         finally:
             self._busy = False
         self.update_views()
+        page = getattr(self.win, "calib_page", None)
+        if page is not None:
+            page.refresh_corrections()
 
     def _ticked(self, it):
         if self._busy or it.column() != 0:
@@ -23100,6 +23467,10 @@ class InterfPanel(W.QWidget):
                 self.val.setItem(i, j, it)
         self.val.resizeColumnsToContents()
         self.val.setColumnWidth(0, 330)
+        self.verdicts = {r["id"]: r["verdict"] for _, r in tab.iterrows()}
+        page = getattr(self.win, "calib_page", None)
+        if page is not None:
+            page.refresh_corrections()
 
     @safe
     def report_204(self):
@@ -23302,7 +23673,7 @@ class InterfPanel(W.QWidget):
 
     def _rm_later(self):
         """The standards table takes seconds on a full session, so it waits until the ticks stop changing and only runs when the tab is shown."""
-        if getattr(self, "_wf", None) is None and hasattr(self, "_rm_timer") and self.win.tab_name() == "Interferences":
+        if getattr(self, "_wf", None) is None and hasattr(self, "_rm_timer") and self.win.tab_name() in ("Interferences", "Calibrate"):
             self._rm_timer.start(1500)
 
     def update_rm_panel(self):
@@ -23321,6 +23692,7 @@ class InterfPanel(W.QWidget):
         try:
             tab, summ = vc.rm_panel(self.s, self.detail["raw"], self.s.interf)
             self._rmkey = key
+            self.rm_data = (tab, summ)
         except Exception as e:
             self.rm_tab.setRowCount(0)
             self.rm_note.setText(str(e))
@@ -23408,7 +23780,9 @@ class InterfPanel(W.QWidget):
         self.win.quant_panel.refill()
         if apply_strategy:
             self.win.quant_panel.sync_strategy(res["final"].get("strategy"), res["final"].get("strategy76"))
-        self.show_workflow(res)
+        self.last_workflow = res
+        if not self.quiet:
+            self.show_workflow(res)
         return res
 
     def show_workflow(self, res):
@@ -23490,6 +23864,921 @@ class InterfPanel(W.QWidget):
         self.refill()
 
 
+def std_layout(sess):
+    """The standards by reference material: {rm: dict(lines, maps)}. A standard counts as a map when it sits in its own laser image
+    (the image holds nothing but lines of that material) and the image has at least four lines."""
+    lines = [i for i in sess.infos if i.use]
+    by_image = {}
+    for i in lines:
+        by_image.setdefault((i.image_name or "").strip(), []).append(i)
+    out = {}
+    for i in lines:
+        if i.role == "standard" and i.rm:
+            out.setdefault(i.rm, dict(lines=0, maps=0))["lines"] += 1
+    for rm, d in out.items():
+        for img, ls in by_image.items():
+            mine = [i for i in ls if i.role == "standard" and i.rm == rm]
+            if img and len(mine) >= 4 and len(mine) == len(ls):
+                d["maps"] += 1
+    return out
+
+
+def _paint_plots(gw):
+    """Background, axes and titles of a GraphicsLayoutWidget in the chosen plot background (white unless Preferences say otherwise)."""
+    st = bg_style(GRAPH_BG or "white")
+    gw.setBackground(st["live"])
+    fg = QtGui.QColor(*st["fg"])
+    for it in list(gw.ci.items.keys()):
+        if isinstance(it, pg.PlotItem):
+            for ax in ("left", "bottom"):
+                it.getAxis(ax).setPen(fg)
+                it.getAxis(ax).setTextPen(fg)
+            if it.titleLabel.text:
+                it.setTitle(it.titleLabel.text, color=fg.name(), size="10pt")
+
+
+def std_groups(sess):
+    """The standards laid out for plotting: one group per laser image that holds only one material (a map) and one group per material for its
+    remaining lines. Each group is dict(rm, kind 'map' or 'lines', title, lines [StdLine in image order])."""
+    infos = [i for i in sess.infos if i.use]
+    by_image = {}
+    for i in infos:
+        by_image.setdefault((i.image_name or "").strip(), []).append(i)
+    map_img = set()
+    for img, ls in by_image.items():
+        rms = {i.rm for i in ls if i.role == "standard" and i.rm}
+        if img and len(ls) >= 4 and len(rms) == 1 and all(i.role == "standard" and i.rm for i in ls):
+            map_img.add(img)
+    maps, rest = {}, {}
+    for sl in sess.standards:
+        if not sl.info.rm:
+            continue
+        img = (sl.info.image_name or "").strip()
+        if img in map_img:
+            maps.setdefault((sl.info.rm, img), []).append(sl)
+        else:
+            rest.setdefault(sl.info.rm, []).append(sl)
+    out = []
+    for (rm, img), ls in sorted(maps.items()):
+        out.append(dict(rm=rm, kind="map", title=f"{rm}, map {img}" if img and img != rm else f"{rm}, map", lines=sorted(ls, key=lambda x: x.info.line_number)))
+    for rm, ls in sorted(rest.items()):
+        out.append(dict(rm=rm, kind="lines", title=f"{rm}, {len(ls)} line{'s' if len(ls) != 1 else ''}", lines=sorted(ls, key=lambda x: x.time_s)))
+    return out
+
+
+class StdGallery(W.QWidget):
+    """Every standard for one channel or ratio: a picture for each map, and the profiles of the lines for a material that was run as lines or spots.
+    Lines the calibration uses are marked green, those it leaves out red, so what is being averaged can be seen."""
+    RATIOS = (("206Pb/238U", "206Pb", "238U"), ("207Pb/206Pb", "207Pb", "206Pb"), ("208Pb/232Th", "208Pb", "232Th"))
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        v = W.QVBoxLayout(self)
+        r = W.QHBoxLayout()
+        self.ch = W.QComboBox()
+        self.scale = W.QComboBox()
+        self.scale.addItems(["log10", "linear"])
+        self.cmap = W.QComboBox()
+        self.cmap.addItems(CMAP_CHOICES)
+        self.cols = _spin(1, 8, 3, 0, 1)
+        for lab, w in (("Channel or ratio", self.ch), ("Scale", self.scale), ("Colours", self.cmap), ("Columns", self.cols)):
+            r.addWidget(W.QLabel(lab))
+            r.addWidget(w)
+        r.addStretch(1)
+        v.addLayout(r)
+        self.note = NoteLabel("")
+        self.note.setWordWrap(True)
+        v.addWidget(self.note)
+        self.glw = pg.GraphicsLayoutWidget()
+        v.addWidget(self.glw, 1)
+        self._labels = []
+        for w in (self.scale, self.cmap):
+            w.currentIndexChanged.connect(lambda _i: self.draw())
+        self.cols.valueChanged.connect(lambda _v: self.draw())
+        self.ch.currentIndexChanged.connect(lambda _i: self.draw())
+
+    def refresh(self):
+        s = self.win.s
+        labs = list(s.labels) if s.map is not None else []
+        items = [n for n, a, b in self.RATIOS if a in labs and b in labs] + labs
+        if items != self._labels:
+            cur = self.ch.currentText()
+            self.ch.blockSignals(True)
+            self.ch.clear()
+            self.ch.addItems(items)
+            if cur in items:
+                self.ch.setCurrentText(cur)
+            elif "238U" in items:
+                self.ch.setCurrentText("238U")
+            self.ch.blockSignals(False)
+            self._labels = items
+        self.draw()
+
+    def _values(self, sl, spec):
+        s = self.win.s
+        for n, a, b in self.RATIOS:
+            if n == spec:
+                ja, jb = s._chan.get(a), s._chan.get(b)
+                with np.errstate(all="ignore"):
+                    x = sl.cps[:, ja].astype(float) / np.where(sl.cps[:, jb] > 0, sl.cps[:, jb], np.nan)
+                break
+        else:
+            x = sl.cps[:, s._chan[spec]].astype(float)
+        return np.where(sl.mask, x, np.nan)
+
+    def draw(self):
+        s = self.win.s
+        g = self.glw
+        g.clear()
+        _paint_plots(g)
+        spec = self.ch.currentText()
+        if s.map is None or not s.standards or not spec:
+            self.note.setText("Build the map on the Import tab and assign standards (role and RM name) to see them here.")
+            return
+        groups = std_groups(s)
+        if not groups:
+            self.note.setText("No standard has a reference material name yet.")
+            return
+        status = {}
+        if "/" not in spec:
+            try:
+                rows, _n = vc.calib_series(s, spec, "")
+                status = {r["member"]: r["status"] for r in rows}
+            except Exception:
+                status = {}
+        log = self.scale.currentText() == "log10"
+        data = []
+        for gr in groups:
+            data.append([self._values(sl, spec) for sl in gr["lines"]])
+        allv = np.concatenate([x[np.isfinite(x) & ((x > 0) if log else True)] for d in data for x in d] or [np.zeros(0)])
+        if not allv.size:
+            self.note.setText("No usable pixels for this channel.")
+            return
+        tv = np.log10(allv) if log else allv
+        lo, hi = np.percentile(tv, [2, 98])
+        ncol = int(self.cols.value())
+        lut = get_lut(self.cmap.currentText())
+        col_of = {"used": (30, 150, 70), "rejected": (200, 50, 50)}
+        for k, (gr, d) in enumerate(zip(groups, data)):
+            if k and k % ncol == 0:
+                g.nextRow()
+            p = g.addPlot(title=gr["title"])
+            p.showGrid(x=True, y=True, alpha=0.15)
+            if gr["kind"] == "map":
+                npx = max(len(x) for x in d)
+                arr = np.full((len(d), npx), np.nan, np.float32)
+                for i, x in enumerate(d):
+                    arr[i, :len(x)] = x
+                if log:
+                    with np.errstate(all="ignore"):
+                        arr = np.where(arr > 0, np.log10(arr), np.nan).astype(np.float32)
+                img = pg.ImageItem(arr.T)
+                img.setLookupTable(lut)
+                img.setLevels((lo, hi))
+                p.addItem(img)
+                p.invertY(True)
+                p.setLabel("bottom", "pixel along the line")
+                p.setLabel("left", "line")
+                if status:
+                    sw = np.zeros((1, len(gr["lines"]), 4), np.uint8)
+                    for i, sl in enumerate(gr["lines"]):
+                        c = col_of.get(status.get(sl.info.member), (190, 190, 190))
+                        sw[0, i] = (*c, 255)
+                    simg = pg.ImageItem(sw, axisOrder="row-major")
+                    simg.setRect(QtCore.QRectF(-max(npx * 0.08, 2.5), 0, max(npx * 0.05, 1.5), len(gr["lines"])))
+                    p.addItem(simg)
+            else:
+                p.setLabel("bottom", "pixel along the line")
+                p.setLabel("left", spec)
+                if log:
+                    p.setLogMode(False, True)
+                for sl, x in zip(gr["lines"], d):
+                    st = status.get(sl.info.member)
+                    c = col_of.get(st, (120, 120, 120))
+                    ok = np.isfinite(x) & ((x > 0) if log else True)
+                    if ok.any():
+                        p.plot(np.arange(len(x))[ok], x[ok], pen=pg.mkPen(*c, 150, width=1))
+        _paint_plots(g)
+        n_used = sum(1 for v_ in status.values() if v_ == "used")
+        n_rej = sum(1 for v_ in status.values() if v_ == "rejected")
+        self.note.setText((f"{spec}. Green marks a line the calibration uses ({n_used}), red one it leaves out ({n_rej}). " if status else f"{spec}. ")
+                          + "Colour range is shared between the pictures, from the 2nd to the 98th percentile.")
+
+
+class CorrectionsView(W.QWidget):
+    """What the interference corrections did to the standards: for each material the measure now (ticked corrections) beside the measure with none."""
+    PANELS = (("weak", "Weak-signal bias, %"), ("e68", "206Pb/238U error, %"), ("c204", "204 signal, cps"), ("tw", "Tera-Wasserburg age error, %"))
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        v = W.QVBoxLayout(self)
+        self.note = NoteLabel("")
+        self.note.setWordWrap(True)
+        v.addWidget(self.note)
+        self.glw = pg.GraphicsLayoutWidget()
+        v.addWidget(self.glw, 1)
+
+    def refresh(self):
+        ip = self.win.interf_panel
+        try:
+            ip.update_rm_panel()
+        except Exception:
+            pass
+        g = self.glw
+        g.clear()
+        _paint_plots(g)
+        data = getattr(ip, "rm_data", None)
+        if not data:
+            self.note.setText("Nothing to compare yet. Run with the corrections on Automatic, or analyse in Advanced, Interferences.")
+            return
+        tab, summ = data
+        rms = [str(r) for r in tab["rm"]]
+        x = np.arange(len(rms), dtype=float)
+        for k, (key, title) in enumerate(self.PANELS):
+            if k and k % 2 == 0:
+                g.nextRow()
+            if key not in tab or not np.isfinite(np.asarray(tab[key], float)).any():
+                continue
+            p = g.addPlot(title=title)
+            p.showGrid(y=True, alpha=0.2)
+            now = np.nan_to_num(np.asarray(tab[key], float))
+            none = np.nan_to_num(np.asarray(tab[key + "_none"], float))
+            p.addItem(pg.BarGraphItem(x=x - 0.2, height=none, width=0.35, brush=pg.mkBrush(150, 150, 150), name="no corrections"))
+            p.addItem(pg.BarGraphItem(x=x + 0.2, height=now, width=0.35, brush=pg.mkBrush(40, 130, 90), name="ticked corrections"))
+            p.getAxis("bottom").setTicks([[(float(i), r) for i, r in enumerate(rms)]])
+            p.addLegend(offset=(5, 5))
+        _paint_plots(g)
+        n, z = summ["now"], summ["none"]
+        self.note.setText(f"All standards, grey with no corrections and green with the ticked ones. Smaller is better. Weak-signal bias {n['weak']:.0f}% (none {z['weak']:.0f}%), "
+                          f"206Pb/238U error {n['upb']:.0f}% (none {z['upb']:.0f}%).")
+
+
+class CalibWorkspace(W.QTabWidget):
+    """The plots of the Calibrate tab, in the space the map takes elsewhere: the standards as maps or lines, the trace element QA/QC, the U-Pb QA/QC,
+    what the corrections did, and the diagnostics of the empty masses."""
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.gallery = StdGallery(win)
+        self.tqa = TraceQADialog(win)
+        self.uqa = QADialog(win)
+        for d in (self.tqa, self.uqa):
+            d.setWindowFlags(Qt.WindowType.Widget)
+        self.corr = CorrectionsView(win)
+        self.addTab(self.gallery, "Standards")
+        self.addTab(self.tqa, "Trace element QA/QC")
+        self.addTab(self.uqa, "U-Pb QA/QC")
+        self.addTab(self.corr, "Corrections")
+        self.addTab(win.interf_panel.plot_box, "Empty masses")
+        self.currentChanged.connect(lambda _i: self.refresh_current())
+        win.quant_panel.qa = self.uqa
+        win.quant_panel.tqa = self.tqa
+
+    def refresh_current(self):
+        w = self.currentWidget()
+        try:
+            if w is self.gallery:
+                self.gallery.refresh()
+            elif w is self.tqa:
+                self.tqa.refresh()
+            elif w is self.uqa:
+                self.win.quant_panel.collect_upb()
+                self.uqa.refresh()
+            elif w is self.corr:
+                self.corr.refresh()
+            else:
+                self.win.interf_panel.update_views()
+        except Exception as e:
+            self.win.statusBar().showMessage(f"Could not draw this plot: {e}")
+
+    def show_page(self, w):
+        self.win.show_tab("Calibrate")
+        self.setCurrentWidget(w)
+        self.refresh_current()
+
+
+class CalibratePage(W.QScrollArea):
+    """The Calibrate tab: the standards, a card each for trace elements and U-Pb (run, check the standards, QA/QC) and the interference corrections as their background.
+    Every detailed setting stays on the Interferences and Quantify pages next to it. This page reads and writes the widgets of those pages,
+    so the two always agree."""
+    FAMILIES = (("Gas blank and pedestal", ("pedestal", "gas blank")), ("Isobars", ("isobar",)), ("Oxides", ("oxide",)),
+                ("Tails", ("tail",)), ("Hydrides", ("hydride",)), ("Doubly charged ions", ("doubly charged",)), ("Line rates", ("line rates",)))
+    VERDICTS = {"helps": ("Helps", (30, 130, 60)), "hurts": ("Hurts", (190, 40, 40)), "mixed": ("Mixed", (179, 89, 0)),
+                "no clear effect": ("No clear effect", (110, 108, 100))}
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self._busy = False
+        self._expanded = False
+        self.setWidgetResizable(True)
+        self.setFrameShape(W.QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        body = W.QWidget()
+        self.setWidget(body)
+        v = W.QVBoxLayout(body)
+        v.setContentsMargins(6, 6, 6, 6)
+        head = W.QHBoxLayout()
+        self.chip = W.QLabel("")
+        head.addWidget(self.chip)
+        head.addStretch(1)
+        v.addLayout(head)
+
+        g1 = W.QGroupBox("1  Standards")
+        v1 = W.QVBoxLayout(g1)
+        self.std_note = NoteLabel("")
+        v1.addWidget(self.std_note)
+        self.std = W.QTableWidget(0, 4)
+        self.std.setHorizontalHeaderLabels(["Material", "Found", "Trace elements", "U-Pb"])
+        self.std.verticalHeader().setVisible(False)
+        self.std.horizontalHeader().setStretchLastSection(False)
+        self.std.horizontalHeader().setSectionResizeMode(1, W.QHeaderView.ResizeMode.Stretch)
+        for c in (0, 2, 3):
+            self.std.horizontalHeader().setSectionResizeMode(c, W.QHeaderView.ResizeMode.ResizeToContents)
+        self.std.setEditTriggers(W.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.std.setSelectionMode(W.QAbstractItemView.SelectionMode.NoSelection)
+        self.std.setToolTip("The same material can serve both: tick Trace elements to calibrate concentrations on it, and give it a U-Pb role. "
+                            "Trace elements needs accepted values for the material (Quantify, Reference materials)")
+        v1.addWidget(self.std)
+        v.addWidget(g1)
+
+        def card_buttons(layout, run_text, run_tip, run_fn, check_fn, qa_fn, page):
+            rr = W.QHBoxLayout()
+            br = W.QPushButton(run_text)
+            br.setObjectName("primary")
+            br.setMinimumHeight(34)
+            br.setToolTip(run_tip)
+            br.clicked.connect(run_fn)
+            bc = W.QPushButton("Check standards")
+            bc.setToolTip("Quantify the standards as unknowns and list how far each is from its accepted value")
+            bc.clicked.connect(check_fn)
+            bq = W.QPushButton("QA/QC")
+            bq.setToolTip("Every standard and every line, with plots")
+            bq.clicked.connect(qa_fn)
+            bs = W.QPushButton("Settings")
+            bs.clicked.connect(lambda: self.open_quant(page))
+            for x in (br, bc, bq, bs):
+                rr.addWidget(x)
+            rr.addStretch(1)
+            layout.addLayout(rr)
+            return br
+
+        g4 = W.QGroupBox("2  Trace elements")
+        v4 = W.QVBoxLayout(g4)
+        self.q_trace = W.QLabel("")
+        self.q_trace.setWordWrap(True)
+        v4.addWidget(self.q_trace)
+        self.t_min = W.QTableWidget(0, 3)
+        self.t_min.setHorizontalHeaderLabels(["Mineral", "Method", "Internal standard (channel=ppm)"])
+        self.t_min.horizontalHeader().setSectionResizeMode(2, W.QHeaderView.ResizeMode.Stretch)
+        self.t_min.setToolTip("The same table as Advanced, Quantify, Trace elements. internal: ratio to an internal standard. onepoint: cps per ppm of the standards. sum: oxide sum")
+        v4.addWidget(self.t_min)
+        self.b_ppm = card_buttons(v4, "Run trace elements", "Applies the corrections (as set in section 4), calibrates on the standards and makes the ppm: layers",
+                                  lambda: self.run_trace(), lambda: self.check_trace(), lambda: self.win.quant_panel.open_trace_qa(), 0)
+        self.t_chk = W.QTableWidget(0, 4)
+        self.t_chk.setHorizontalHeaderLabels(["Standard", "Lines", "Bias, %", "Scatter, %"])
+        self.t_chk.verticalHeader().setVisible(False)
+        self.t_chk.horizontalHeader().setStretchLastSection(True)
+        self.t_chk.setEditTriggers(W.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.t_chk.setVisible(False)
+        v4.addWidget(self.t_chk)
+        self.t_res = NoteLabel("")
+        self.t_res.setWordWrap(True)
+        v4.addWidget(self.t_res)
+        v.addWidget(g4)
+
+        g5 = W.QGroupBox("3  U-Pb")
+        v5 = W.QVBoxLayout(g5)
+        self.q_upb = W.QLabel("")
+        self.q_upb.setWordWrap(True)
+        v5.addWidget(self.q_upb)
+        self.u_morgan = W.QCheckBox("Morgan background correction")
+        self.u_morgan.setToolTip("Same switch as Advanced, Quantify, U-Pb. Run keeps it only when it clearly helps the secondary standards")
+        self.u_morgan.toggled.connect(lambda on: self.win.quant_panel.m_on.setChecked(on))
+        mr = W.QHBoxLayout()
+        mr.addWidget(self.u_morgan)
+        v5.addLayout(mr)
+        self.u_keep = W.QCheckBox("Keep my primary and secondary choices")
+        self.u_keep.setToolTip("Off: Run picks the U-Pb strategy (primary standards, drift, outlier limit, Morgan). On: your roles stay and only Morgan is refitted")
+        v5.addWidget(self.u_keep)
+        self.b_upb = card_buttons(v5, "Run U-Pb", "Applies the corrections (as set in section 4), picks the U-Pb strategy and makes the U-Pb layers",
+                                  lambda: self.run_upb(), lambda: self.check_upb(), lambda: self.win.quant_panel.open_qa(), 1)
+        bst = W.QPushButton("Best strategy...")
+        mr.addStretch(1)
+        bst.setToolTip("Try primary standards, drift models, outlier limits and Morgan, and rank them by how accurately the other standards come out")
+        bst.clicked.connect(lambda: self.win.quant_panel.find_strategy())
+        mr.addWidget(bst)
+        self.u_chk2 = W.QTableWidget(0, 5)
+        self.u_chk2.setHorizontalHeaderLabels(["Standard", "Lines", "206Pb/238U offset, %", "2 SE, %", "Within band"])
+        self.u_chk2.verticalHeader().setVisible(False)
+        self.u_chk2.horizontalHeader().setStretchLastSection(True)
+        self.u_chk2.setEditTriggers(W.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.u_chk2.setVisible(False)
+        v5.addWidget(self.u_chk2)
+        self.u_res = NoteLabel("")
+        self.u_res.setWordWrap(True)
+        v5.addWidget(self.u_res)
+        v.addWidget(g5)
+
+        g2 = W.QGroupBox("4  Interference corrections")
+        v2 = W.QVBoxLayout(g2)
+        v2.addWidget(NoteLabel("These run in the background of the two runs above. Automatic learns them from your standards and keeps the ones that help. "
+                               "Manual uses the ones you tick. Off applies none."))
+        r = W.QHBoxLayout()
+        r.addWidget(W.QLabel("Corrections"))
+        self.mode = W.QComboBox()
+        self.mode.addItems(["Automatic", "Manual", "Off"])
+        self.mode.setToolTip("Automatic: each Run learns the corrections first. Manual: the ticked corrections are applied as they are. Off: none")
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+        r.addWidget(self.mode)
+        b_test = W.QPushButton("Assess")
+        b_test.setToolTip("Adds the Helps, Hurts or Mixed verdict: every correction is judged by how well the standards agree with it in and out. It can take a few minutes")
+        b_test.clicked.connect(lambda: self.test())
+        r.addWidget(b_test)
+        r.addStretch(1)
+        v2.addLayout(r)
+        self.corr_sum = W.QLabel("")
+        self.corr_sum.setWordWrap(True)
+        v2.addWidget(self.corr_sum)
+        self.f_corr = Fold("Individual corrections and what they did to the standards", False)
+        self.tree = W.QTreeWidget()
+        self.tree.setColumnCount(3)
+        self.tree.setHeaderLabels(["Correction", "Effect", "Verdict"])
+        self.tree.setRootIsDecorated(True)
+        self.tree.setMinimumHeight(190)
+        self.tree.header().setStretchLastSection(False)
+        self.tree.header().setSectionResizeMode(0, W.QHeaderView.ResizeMode.Stretch)
+        self.tree.header().setSectionResizeMode(1, W.QHeaderView.ResizeMode.ResizeToContents)
+        self.tree.header().setSectionResizeMode(2, W.QHeaderView.ResizeMode.ResizeToContents)
+        self.tree.itemChanged.connect(self._tree_changed)
+        self.f_corr.add(self.tree)
+        self.corr_note = NoteLabel("")
+        self.f_corr.add(self.corr_note)
+        ip = win.interf_panel
+        self.f_corr.add(NoteLabel("Each standard quantified as an unknown. In brackets: with no corrections. Smaller is better."))
+        self.f_corr.add(ip.rm_tab)
+        self.f_corr.add(ip.rm_note)
+        v2.addWidget(self.f_corr)
+        v.addWidget(g2)
+        self._expanded = True
+        self._timer = QtCore.QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(lambda: self._rebuild_now())
+
+        self.f_int = Fold("Advanced: interferences, every setting and table behind the corrections")
+        self.f_int.add(self.win.interf_panel)
+        self.f_q = Fold("Advanced: quantify, trace element, U-Pb, ratio and reference value settings")
+        self.f_q.add(self.win.quant_panel)
+        v.addWidget(self.f_int)
+        v.addWidget(self.f_q)
+        self.f_int.head.toggled.connect(lambda _on: self.win.on_tab_changed())
+        self.f_q.head.toggled.connect(lambda _on: self.win.on_tab_changed())
+        v.addStretch(1)
+        self._set_chip("Not calibrated yet", "idle")
+
+    # ---- small helpers
+    @property
+    def s(self):
+        return self.win.s
+
+    def _set_chip(self, text, kind):
+        col = {"ok": "#1F6B3A", "busy": "#8A4B00", "idle": "#55524A", "warn": "#A12B2B"}.get(kind, "#55524A")
+        self.chip.setText("● " + text)
+        self.chip.setStyleSheet(f"color: {col}; font-weight: 600;")
+
+    def _chip_now(self):
+        ip = self.win.interf_panel
+        if self.s.map is None:
+            self._set_chip("Build the map on the Import tab first", "idle")
+        elif not self.s.interf.rules:
+            self._set_chip("Map built without corrections", "idle")
+        elif ip.on_ids() != ip._built:
+            self._set_chip("Corrections changed, rebuilding soon", "busy")
+        else:
+            n = len(ip.on_ids())
+            self._set_chip(f"Map rebuilt with {n} correction{'s' if n != 1 else ''}" if n else "Map built without corrections", "ok")
+
+    def refresh(self):
+        q = self.win.quant_panel
+        try:
+            q.refill()
+        except Exception:
+            pass
+        self.refresh_standards()
+        self.refresh_corrections()
+        self.refresh_quant()
+        self._chip_now()
+        self.win.interf_panel.update_rm_panel()
+
+    # ---- 1 standards
+    def refresh_standards(self):
+        s, q = self.s, self.win.quant_panel
+        lay = std_layout(s)
+        self._busy = True
+        try:
+            rms = sorted(lay)
+            self.std.setRowCount(len(rms))
+            trace_items = set(q.rm_list.items())
+            trace_on = set(q.rm_list.checked()) if trace_items else set(s.quant.rms or [r for r in rms if s.rm_table.get(r)])
+            roles = {q.ut.item(r, 0).text(): q.ut.cellWidget(r, 1).currentText() for r in range(q.ut.rowCount())}
+            for k, rm in enumerate(rms):
+                d = lay[rm]
+                it = W.QTableWidgetItem(rm)
+                self.std.setItem(k, 0, it)
+                found = (f"{d['maps']} map{'s' if d['maps'] != 1 else ''}, {d['lines']} lines" if d["maps"]
+                         else f"{d['lines']} line{'s' if d['lines'] != 1 else ''}")
+                self.std.setItem(k, 1, W.QTableWidgetItem(found))
+                has_vals = bool(s.rm_table.get(rm))
+                cb = W.QCheckBox()
+                cb.setChecked(has_vals and rm in trace_on)
+                cb.setEnabled(has_vals)
+                if not has_vals:
+                    cb.setToolTip(f"No accepted element values for {rm}. Add them under Quantify, Reference materials")
+                cb.toggled.connect(lambda on, n=rm: self._trace_toggled(n, on))
+                holder = W.QWidget()
+                hl = W.QHBoxLayout(holder)
+                hl.setContentsMargins(8, 0, 0, 0)
+                hl.addWidget(cb)
+                self.std.setCellWidget(k, 2, holder)
+                co = W.QComboBox()
+                co.addItems(["unused", "primary", "secondary"])
+                co.setCurrentText(roles.get(rm, "unused"))
+                co.currentTextChanged.connect(lambda t, n=rm: self._upb_changed(n, t))
+                self.std.setCellWidget(k, 3, co)
+            self.std.resizeColumnToContents(0)
+            self.std.resizeColumnToContents(1)
+            self.std.resizeColumnToContents(2)
+            fit_table_height(self.std, 2, 10)
+            maps = sum(1 for d in lay.values() if d["maps"])
+            self.std_note.setText("" if not lay else
+                                  (f"{maps} of {len(lay)} materials sit in their own image and are read as maps. " if maps else "")
+                                  + "A material can be used for trace elements and for U-Pb at the same time.")
+            if not lay:
+                self.std_note.setText("No standards yet. On the Import and group tab, set the role of the standard lines and choose their reference material.")
+        finally:
+            self._busy = False
+
+    def _trace_toggled(self, rm, on):
+        if self._busy:
+            return
+        q = self.win.quant_panel
+        lst = q.rm_list.list
+        for i in range(lst.count()):
+            if lst.item(i).text() == rm:
+                lst.item(i).setCheckState(CHECKED if on else UNCHECKED)
+        self.refresh_quant()
+
+    def _upb_changed(self, rm, role):
+        if self._busy:
+            return
+        q = self.win.quant_panel
+        for r in range(q.ut.rowCount()):
+            if q.ut.item(r, 0).text() == rm:
+                q.ut.cellWidget(r, 1).setCurrentText(role)
+        self.refresh_quant()
+
+    # ---- 2 corrections
+    def _family_of(self, rule):
+        for name, fams in self.FAMILIES:
+            if rule.family in fams:
+                return name
+        return "Other"
+
+    def refresh_corrections(self):
+        s, ip = self.s, self.win.interf_panel
+        rules = s.interf.rules
+        self._busy = True
+        try:
+            self.tree.clear()
+            order = [n for n, _f in self.FAMILIES] + ["Other"]
+            groups = {}
+            for r in rules:
+                groups.setdefault(self._family_of(r), []).append(r)
+            for name in order:
+                rs = groups.get(name)
+                if not rs:
+                    continue
+                top = W.QTreeWidgetItem([name, "", ""])
+                top.setFlags(top.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsAutoTristate)
+                f = top.font(0)
+                f.setBold(True)
+                top.setFont(0, f)
+                self.tree.addTopLevelItem(top)
+                vs = []
+                for r in rs:
+                    ch = W.QTreeWidgetItem([r.text, r.effect, ""])
+                    ch.setFlags(ch.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    ch.setCheckState(0, CHECKED if r.enabled else UNCHECKED)
+                    ch.setData(0, Qt.ItemDataRole.UserRole, r.id)
+                    ch.setToolTip(0, r.evidence + ("\n\nFlags: " + "; ".join(r.flags) if r.flags else ""))
+                    v = ip.verdicts.get(r.id)
+                    if v:
+                        vs.append(v)
+                        self._verdict_cell(ch, v)
+                    top.addChild(ch)
+                n_on = sum(1 for r in rs if r.enabled)
+                top.setCheckState(0, CHECKED if n_on == len(rs) else UNCHECKED if n_on == 0 else Qt.CheckState.PartiallyChecked)
+                if vs:
+                    top.setText(2, "")
+                    agg = "hurts" if "hurts" in vs else "mixed" if "mixed" in vs else "helps" if "helps" in vs else "no clear effect"
+                    self._verdict_cell(top, agg)
+                else:
+                    top.setText(2, "not tested")
+                    top.setForeground(2, QtGui.QBrush(QtGui.QColor(110, 108, 100)))
+                top.setExpanded(self._expanded)
+            self.tree.setRootIsDecorated(self._expanded)
+            self.corr_note.setText("" if rules else "No corrections yet. Run with the corrections on Automatic learns them, or use the Interferences page in Advanced.")
+            self.refresh_corr_summary()
+        finally:
+            self._busy = False
+
+    def _verdict_cell(self, item, v):
+        txt, rgb = self.VERDICTS.get(v, (v, (110, 108, 100)))
+        item.setText(2, txt)
+        item.setForeground(2, QtGui.QBrush(QtGui.QColor(*rgb)))
+
+    def _tree_changed(self, item, col):
+        if self._busy or col != 0:
+            return
+        by_id = {r.id: r for r in self.s.interf.rules}
+        for i in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(i)
+            for j in range(top.childCount()):
+                ch = top.child(j)
+                r = by_id.get(ch.data(0, Qt.ItemDataRole.UserRole))
+                if r is not None:
+                    r.enabled = ch.checkState(0) == CHECKED
+        self._chip_now()
+        self._timer.start(900)
+
+    def _rebuild_now(self):
+        s, ip = self.s, self.win.interf_panel
+        if not s.interf.rules or ip.on_ids() == ip._built:
+            self._chip_now()
+            return
+        if s.map is None:
+            self._chip_now()
+            return
+        self._set_chip("Rebuilding the map...", "busy")
+        W.QApplication.processEvents()
+        ip.refill()
+        ip.rebuild()
+        ip.update_rm_panel()
+        self.refresh()
+
+    # ---- corrections mode
+    def _mode_changed(self, _i=0):
+        if self._busy:
+            return
+        if self.mode.currentText() == "Off" and self.s.interf.rules:
+            for r in self.s.interf.rules:
+                r.enabled = False
+            self.refresh_corrections()
+            self._chip_now()
+            self._timer.start(900)
+        self.refresh_corr_summary()
+
+    def refresh_corr_summary(self):
+        rules = self.s.interf.rules
+        on = sum(1 for r in rules if r.enabled)
+        m = self.mode.currentText()
+        if m == "Off":
+            t = "No corrections are applied."
+        elif not rules:
+            t = "No corrections learned yet. " + ("Run learns them from your standards." if m == "Automatic" else "Use Assess, or switch to Automatic.")
+        else:
+            t = f"{on} of {len(rules)} corrections on."
+            vs = [self.win.interf_panel.verdicts.get(r.id) for r in rules if r.enabled]
+            if vs and any(vs):
+                t += f" Verdicts of the ones on: {sum(v == 'helps' for v in vs)} help, {sum(v == 'hurts' for v in vs)} hurt, {sum(v in ('mixed', 'no clear effect') for v in vs)} unclear."
+        self.corr_sum.setText(t)
+
+    # ---- the two runs
+    def _guard(self):
+        s = self.s
+        if s.source is None:
+            raise ValueError(vc.NO_SOURCE)
+        if s.map is None:
+            raise ValueError("Build the map once on the Import tab (pick the channels first), set the standards, then come back")
+
+    def _corrections_step(self, strategy):
+        """The background of a run: learn the corrections (Automatic), or make sure the map holds the ticked ones (Manual, Off)."""
+        s, q, ip = self.s, self.win.quant_panel, self.win.interf_panel
+        for f in (q.collect_trace, q.collect_upb):          # the optimiser scores what is set up now
+            try:
+                f()
+            except ValueError:
+                pass
+        if self.mode.currentText() != "Automatic":
+            self._rebuild_now()
+            return ""
+        self._set_chip("Learning the corrections...", "busy")
+        W.QApplication.processEvents()
+        ip.quiet = True
+        ip.last_workflow = None
+        try:
+            res = ip._optimize(apply_strategy=strategy)
+            if ip.detail is not None and len({str(x) for x in np.asarray(ip.detail["raw"].rm_of)}) >= 2:
+                try:
+                    type(ip).validate.__wrapped__(ip)                # the verdicts; a failure here is not a failure of the run
+                except Exception:
+                    pass
+        except (ValueError, vc.CalibError) as e:
+            return f"Corrections skipped ({e}). "
+        finally:
+            ip.quiet = False
+        self._learned_for = id(s.map)
+        return f"Kept {res['winner']}. "
+
+    @safe
+    def run_trace(self):
+        self._guard()
+        q = self.win.quant_panel
+        self.b_ppm.setEnabled(False)
+        try:
+            note = ""
+            if self.mode.currentText() != "Automatic" or getattr(self, "_learned_for", None) != id(self.s.map):
+                note = self._corrections_step(False)
+            q.apply_trace()
+        finally:
+            self.b_ppm.setEnabled(True)
+        self.refresh()
+        self.check_trace(note)
+
+    @safe
+    def run_upb(self):
+        self._guard()
+        q = self.win.quant_panel
+        self.b_upb.setEnabled(False)
+        try:
+            note = self._corrections_step(not self.u_keep.isChecked())
+            q.apply_upb()
+        finally:
+            self.b_upb.setEnabled(True)
+        self.refresh()
+        self.check_upb(note)
+
+    # ---- the standards check, the same for both
+    def check_trace(self, note=""):
+        s, q = self.s, self.win.quant_panel
+        self.t_chk.setVisible(False)
+        try:
+            q.collect_trace()
+            sc, tab = vc.trace_score(s)
+        except Exception as e:
+            self.t_res.setText(note + f"Could not check the standards: {e}")
+            return
+        if sc is None or tab is None or not len(tab):
+            self.t_res.setText(note + "Nothing to check yet: set the standards' accepted values and the channels that get ppm.")
+            return
+        rows = []
+        for rm, d in tab.groupby("rm"):
+            bias = d["recovery_pct"].to_numpy(float) - 100.0
+            spr = np.nan_to_num(d["spread_pct"].to_numpy(float), nan=0.0)
+            rows.append((str(rm), int(round(d["lines"].mean())), float(np.sqrt(np.mean(bias ** 2))), float(np.sqrt(np.mean(spr ** 2)))))
+        t = self.t_chk
+        t.setRowCount(len(rows))
+        for i, r in enumerate(rows):
+            for j, x in enumerate(r):
+                t.setItem(i, j, NumItem(x if j < 2 else round(x, 1)))
+        t.resizeColumnsToContents()
+        fit_table_height(t, 1, 10)
+        t.setVisible(True)
+        nu = nr = 0
+        for lab in [l for l in s.quant.channels if l in s.labels][:40]:
+            try:
+                rr, _n = vc.calib_series(s, lab, "")
+            except Exception:
+                continue
+            nu += sum(r["status"] == "used" for r in rr)
+            nr += sum(r["status"] == "rejected" for r in rr)
+        held = bool(tab.attrs.get("held_out"))
+        self.t_res.setText(note + f"Score {sc:.1f} % ({'standards held out' if held else 'standards in their own calibration'}). Lines in use across the channels: {nu}, rejected: {nr}. "
+                           "Bias and scatter are the root mean square over the elements.")
+
+    def check_upb(self, note=""):
+        s, q = self.s, self.win.quant_panel
+        self.u_chk2.setVisible(False)
+        try:
+            q.collect_upb()
+            _lines, summ, _notes, _x = vc.upb_qaqc(s)
+        except Exception as e:
+            self.u_res.setText(note + f"Could not check the standards: {e}")
+            return
+        sec = summ[summ.role == "secondary"] if len(summ) else summ
+        if not len(sec):
+            self.u_res.setText(note + "Mark at least one standard as secondary (section 1) to check the U-Pb against it.")
+            return
+        t = self.u_chk2
+        t.setRowCount(len(sec))
+        bad = []
+        for i, (_, row) in enumerate(sec.iterrows()):
+            off, se = row.get("206Pb/238U_pct", np.nan), row.get("206Pb/238U_2se_pct", np.nan)
+            ok = bool(abs(off) <= s.upb.tol_pct) if np.isfinite(off) else False
+            if not ok:
+                bad.append(str(row["rm"]))
+            vals = [str(row["rm"]), str(int(row["lines"])), f"{off:+.1f}" if np.isfinite(off) else "", f"{se:.1f}" if np.isfinite(se) else "", "yes" if ok else "no"]
+            for j, x in enumerate(vals):
+                it = W.QTableWidgetItem(x)
+                if j == 4:
+                    it.setForeground(QtGui.QColor("#1a7f37" if ok else "#b42318"))
+                t.setItem(i, j, it)
+        t.resizeColumnsToContents()
+        fit_table_height(t, 1, 10)
+        t.setVisible(True)
+        u = s.upb
+        self.u_res.setText(note + (f"Outside the {u.tol_pct:g} % band: {', '.join(bad)}. Look at their lines in the QA/QC window before you trust them." if bad
+                                   else f"All secondary standards are within the {u.tol_pct:g} % band.")
+                           + f" Primary {', '.join(u.primary)}, {u.drift} drift, Morgan {'on' if u.morgan else 'off'}.")
+
+    @safe
+    def test(self):
+        ip = self.win.interf_panel
+        if ip.detail is None:
+            raise ValueError("Run once with the corrections on Automatic, or analyse on the Interferences page, so there is something to test")
+        self._set_chip("Testing the corrections on the standards...", "busy")
+        W.QApplication.processEvents()
+        W.QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            ip.validate()
+        finally:
+            W.QApplication.restoreOverrideCursor()
+        self._chip_now()
+
+    # ---- 4 quantify summary
+    def refresh_quant(self):
+        q = self.win.quant_panel
+        rms = q.rm_list.checked()
+        mins = [f"{q.mt.item(r, 0).text()} ({q.mt.cellWidget(r, 1).currentText()})" for r in range(q.mt.rowCount())
+                if q.mt.cellWidget(r, 1).currentText() != "off"]
+        self.q_trace.setText("<b>Trace elements</b>: " + (f"calibrated on {', '.join(rms)}" if rms else "no reference material ticked")
+                             + (f". Minerals: {', '.join(mins)}." if mins else ". No mineral has a method yet."))
+        roles = {"primary": [], "secondary": []}
+        for r in range(q.ut.rowCount()):
+            role = q.ut.cellWidget(r, 1).currentText()
+            if role in roles:
+                roles[role].append(q.ut.item(r, 0).text())
+        self.q_upb.setText("<b>U-Pb</b>: " + (f"primary {', '.join(roles['primary'])}" if roles["primary"] else "no primary yet")
+                           + (f", checked on {', '.join(roles['secondary'])}" if roles["secondary"] else "")
+                           + f". Drift {q.u_drift.currentText()}, Morgan {'on' if q.m_on.isChecked() else 'off'}.")
+        self._fill_minerals_mirror()
+        self.u_morgan.blockSignals(True)
+        self.u_morgan.setChecked(q.m_on.isChecked())
+        self.u_morgan.blockSignals(False)
+
+    def _fill_minerals_mirror(self):
+        """The method per mineral table of the Quantify panel, here in short. Edits write straight to that table."""
+        q = self.win.quant_panel
+        t = self.t_min
+        t.blockSignals(True)
+        t.setRowCount(q.mt.rowCount())
+        for r in range(q.mt.rowCount()):
+            it = W.QTableWidgetItem(q.mt.item(r, 0).text())
+            it.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            t.setItem(r, 0, it)
+            cb = W.QComboBox()
+            cb.addItems(["off", "internal", "onepoint", "sum"])
+            cb.setCurrentText(q.mt.cellWidget(r, 1).currentText())
+            cb.currentTextChanged.connect(lambda txt, r=r: self._mirror_edit(r, method=txt))
+            t.setCellWidget(r, 1, cb)
+            t.setItem(r, 2, W.QTableWidgetItem(q.mt.item(r, 2).text()))
+        t.blockSignals(False)
+        try:
+            t.itemChanged.disconnect()
+        except TypeError:
+            pass
+        t.itemChanged.connect(lambda it: self._mirror_edit(it.row(), text=it.text()) if it.column() == 2 else None)
+        t.resizeRowsToContents()
+        fit_table_height(t, 1, 6)
+
+    def _mirror_edit(self, r, method=None, text=None):
+        q = self.win.quant_panel
+        if r >= q.mt.rowCount():
+            return
+        if method is not None:
+            q.mt.cellWidget(r, 1).setCurrentText(method)
+        if text is not None:
+            q.mt.item(r, 2).setText(text)
+        self.refresh_quant_summary_only()
+
+    def refresh_quant_summary_only(self):
+        q = self.win.quant_panel
+        mins = [f"{q.mt.item(r, 0).text()} ({q.mt.cellWidget(r, 1).currentText()})" for r in range(q.mt.rowCount())
+                if q.mt.cellWidget(r, 1).currentText() != "off"]
+        rms = q.rm_list.checked()
+        self.q_trace.setText("<b>Trace elements</b>: " + (f"calibrated on {', '.join(rms)}" if rms else "no reference material ticked")
+                             + (f". Minerals: {', '.join(mins)}." if mins else ". No mineral has a method yet."))
+
+    def open_quant(self, page):
+        q = self.win.quant_panel
+        q.which.setCurrentIndex(page)
+        self.win.show_tab("Quantify")
+        self.ensureWidgetVisible(self.f_q)
+
+    # ---- the one button
 class MainWindow(W.QMainWindow):
     def __init__(self):
         super().__init__()
@@ -24143,43 +25432,28 @@ class MainWindow(W.QMainWindow):
         return self.stats
 
     def _calibrate_tab(self):
-        """One tab for the whole calibration: a shared header (Optimise, Apply everything, the out-of-date warning) over two pages,
-        Interferences (what to take off the counts) and Quantify (ppm and U-Pb ages)."""
+        """One tab for the whole calibration: the Calibrate page, with the Interferences and Quantify settings folded into its Advanced sections."""
         self.interf_panel = InterfPanel(self)
         self.interf_panel.lo.valueChanged.connect(lambda _v: self.interf_panel.lo_changed())
         self.quant_panel = QuantPanel(self)
         q, ip = self.quant_panel, self.interf_panel
+        self.calib_page = CalibratePage(self)
+        self.calib_ws = CalibWorkspace(self)
         box = W.QWidget()
         v = W.QVBoxLayout(box)
         v.setContentsMargins(4, 4, 4, 4)
-        r = W.QHBoxLayout()
-        r.addWidget(q.b_opt, 1)
-        r.addWidget(q.b_all, 1)
-        v.addLayout(r)
-        fo = self.apply_opts = Fold("Options for Apply everything")
-        fo.add(q.all_opt)
-        fo.add(q.all_keep)
-        v.addWidget(fo)
         v.addWidget(q.all_note)
         v.addWidget(ip.stale)
-        self.cal_tabs = W.QTabWidget()
-        sa = W.QScrollArea()
-        sa.setWidgetResizable(True)
-        sa.setFrameShape(W.QFrame.Shape.NoFrame)
-        sa.setWidget(ip)
-        self.cal_tabs.addTab(sa, "Interferences")
-        self.cal_tabs.addTab(q, "Quantify")
-        self.cal_tabs.currentChanged.connect(self.on_tab_changed)
-        v.addWidget(self.cal_tabs, 1)
+        v.addWidget(self.calib_page, 1)
         return box
 
     def show_tab(self, name):
-        """Show a tab by name. 'Interferences' and 'Quantify' are the two pages of the Calibrate tab."""
+        """Show a tab by name. 'Interferences' and 'Quantify' are the Advanced sections of the Calibrate tab: they open there."""
         if name in ("Interferences", "Quantify"):
             self.show_tab("Calibrate")
-            for i in range(self.cal_tabs.count()):
-                if self.cal_tabs.tabText(i) == name:
-                    self.cal_tabs.setCurrentIndex(i)
+            f = self.calib_page.f_int if name == "Interferences" else self.calib_page.f_q
+            if not f.head.isChecked():
+                f.head.setChecked(True)
             return
         for i in range(self.tabs.count()):
             if self.tabs.tabText(i) == name:
@@ -24191,7 +25465,12 @@ class MainWindow(W.QMainWindow):
                 and not sp.startswith("mineral:") and self.disp_mode.currentIndex() == 0):
             self.min_layer.setCurrentText(sp)
             self.sync_find_layers()
-        if self.tab_name() == "Quantify":
+        if self.tab_name() == "Calibrate" and getattr(self, "calib_page", None) is not None:
+            self.calib_page.refresh()
+            sizes = self.split.sizes()
+            if len(sizes) == 2 and sizes[1] < 520 and sum(sizes) > 900:
+                self.split.setSizes([sum(sizes) - 540, 540])
+        if self.tab_name() == "Calibrate" and self.calib_page.f_q.head.isChecked():
             self.quant_panel.refill()
             sizes = self.split.sizes()
             if len(sizes) == 2 and sizes[1] < 600 and sum(sizes) > 900:
@@ -25253,9 +26532,7 @@ class MainWindow(W.QMainWindow):
         tabs = getattr(self, "tabs", None)
         if tabs is None or tabs.count() == 0:
             return ""
-        n = tabs.tabText(tabs.currentIndex())
-        ct = getattr(self, "cal_tabs", None)
-        return ct.tabText(ct.currentIndex()) if n == "Calibrate" and ct is not None else n
+        return tabs.tabText(tabs.currentIndex())
 
     def refresh_working_base(self):
         s = self.s
