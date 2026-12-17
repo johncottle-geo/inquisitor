@@ -17720,6 +17720,7 @@ class GalleryView(W.QWidget):
         outer.setContentsMargins(4, 4, 4, 4)
         top = W.QHBoxLayout()
         b = W.QPushButton("Render (max 50)")
+        b.setObjectName("primary")                 # the theme's orange, like Build map
         top.addWidget(b)
         b_exp = W.QPushButton("Export gallery...")
         b_exp.setToolTip("Save the gallery as a PNG or JPEG, exactly as arranged here")
