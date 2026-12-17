@@ -1272,7 +1272,7 @@ def compare_baseline_methods(seg, specs, channels, folds=8):
         chi = np.nanmean((Y - pred) ** 2 / var, axis=0)
         rel = np.nanmedian(np.abs(Y - pred) / np.maximum(np.abs(Y), 1.0), axis=0)
         res.append(dict(spec=dict(sp), chi2=float(np.nanmedian(chi)), rel_pct=float(100 * np.nanmedian(rel)), per_channel=chi,
-                        channels=[seg.labels[i] for i in ci]))
+                        channels=[seg.labels[i] for i in ci], pred=pred, obs=Y))
     return res
 
 
@@ -21067,23 +21067,30 @@ def qa_age_tables(lines, summ):
 
 class BaselineView(W.QWidget):
     """The baseline fits, shown in the main window in place of the map: one row per kept isotope with the fit it uses (chosen automatically by
-    cross-validation, or set by hand), and the Background means of the selected isotope with its fitted curve."""
+    cross-validation, or set by hand), and for the selected isotope the Background means, the fitted curve, any other options drawn over it,
+    and a table that scores every option so the choice can be judged."""
     FAMILY = {"constant": (170, 170, 170), "linear": (120, 190, 255), "polynomial": (160, 140, 255), "flexible": (255, 170, 90)}
+    OPTION_COLS = [(255, 120, 80), (90, 190, 255), (120, 220, 120), (240, 200, 70), (200, 130, 255), (255, 120, 200), (120, 220, 220),
+                   (255, 255, 255), (200, 160, 110), (140, 200, 160)]
 
     def __init__(self, win):
         super().__init__()
         self.win = win
         self._busy = False
+        self._opts = {}                 # (label, seg key, channels) -> list of option dicts ranked best first
+        self._plotted = set()           # spec strings drawn over the fit
         v = W.QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         r = W.QHBoxLayout()
         self.title = W.QLabel("<b>Baseline fits</b>")
         r.addWidget(self.title)
         r.addStretch(1)
-        self.cands = W.QCheckBox("show the candidate fits")
-        self.cands.setToolTip("Draw every fit the automatic choice tried for the selected isotope, faintly")
-        self.cands.toggled.connect(lambda _c: self.plot())
-        r.addWidget(self.cands)
+        self.band = W.QCheckBox("uncertainty band")
+        self.band.setToolTip("The typical miss of one background stretch: the spread (1 sd) between each stretch's mean and the curve fitted without it. "
+                             "It is an upper bound for the curve itself, which averages many stretches, and a fair measure of how well a single "
+                             "stretch is predicted")
+        self.band.toggled.connect(lambda _c: self.plot())
+        r.addWidget(self.band)
         self.logy = W.QCheckBox("log y")
         self.logy.toggled.connect(lambda _c: self.plot())
         r.addWidget(self.logy)
@@ -21101,20 +21108,52 @@ class BaselineView(W.QWidget):
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(W.QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(W.QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setToolTip("The fit for each isotope. Leave it on the first entry to use the automatic choice, or pick another fit to override it. "
-                              "Score is the cross-validation miss in units of counting noise (1 is the best any fit could do)")
-        self.table.itemSelectionChanged.connect(self.plot)
+        self.table.setToolTip("The fit for each isotope. The first entry of the drop-down is the automatic (optimised) choice, the others override it. "
+                              "Score is the cross-validation miss in units of counting noise (1 is the best any fit could do, lower is better)")
+        self.table.itemSelectionChanged.connect(self._row_changed)
         sp.addWidget(self.table)
-        right = W.QWidget()
-        rv = W.QVBoxLayout(right)
-        rv.setContentsMargins(0, 0, 0, 0)
+        right = W.QSplitter(Qt.Orientation.Vertical)
         self.plt = pg.PlotWidget()
         self.plt.showGrid(x=True, y=True, alpha=0.2)
         self.plt.addLegend()
-        rv.addWidget(self.plt, 1)
+        right.addWidget(self.plt)
+        low = W.QWidget()
+        lv = W.QVBoxLayout(low)
+        lv.setContentsMargins(0, 0, 0, 0)
+        bar = W.QHBoxLayout()
+        self.b_prev, self.b_next = W.QPushButton("\u25c0 Previous option"), W.QPushButton("Next option \u25b6")
+        self.b_prev.setToolTip("Use the option ranked just above the one in use for this isotope")
+        self.b_next.setToolTip("Use the option ranked just below the one in use for this isotope")
+        self.b_prev.clicked.connect(lambda: self.step(-1))
+        self.b_next.clicked.connect(lambda: self.step(1))
+        self.b_use = W.QPushButton("Use highlighted")
+        self.b_use.setToolTip("Use the highlighted row of the options table for this isotope")
+        self.b_use.clicked.connect(self.use_highlighted)
+        self.b_opt = W.QPushButton("Optimised")
+        self.b_opt.setToolTip("Go back to the automatic choice for this isotope")
+        self.b_opt.clicked.connect(self.revert_one)
+        self.b_all = W.QPushButton("Revert all")
+        self.b_all.setToolTip("Remove every hand-set fit: every isotope goes back to the automatic choice")
+        self.b_all.clicked.connect(self.revert_all)
+        for w in (self.b_prev, self.b_next, self.b_use, self.b_opt, self.b_all):
+            bar.addWidget(w)
+        bar.addStretch(1)
+        lv.addLayout(bar)
+        self.opts = W.QTableWidget(0, 4)
+        self.opts.setHorizontalHeaderLabels(["Plot", "Option", "Score", "Typical miss %"])
+        self.opts.verticalHeader().setVisible(False)
+        self.opts.setSelectionBehavior(W.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.opts.setSelectionMode(W.QAbstractItemView.SelectionMode.SingleSelection)
+        self.opts.setToolTip("Every fit tried for the selected isotope, best first. Tick Plot to draw it over the data. Score: cross-validation miss "
+                             "in units of counting noise (lower is better). Typical miss: median relative error of predicting a held-out stretch. "
+                             "A star marks the automatic choice, a dot the fit in use")
+        self.opts.itemChanged.connect(self._opt_ticked)
+        lv.addWidget(self.opts, 1)
         self.info = W.QLabel("")
         self.info.setWordWrap(True)
-        rv.addWidget(self.info)
+        lv.addWidget(self.info)
+        right.addWidget(low)
+        right.setSizes([420, 260])
         sp.addWidget(right)
         sp.setSizes([420, 700])
         v.addWidget(sp, 1)
@@ -21143,7 +21182,7 @@ class BaselineView(W.QWidget):
                 self.info.setText("No lines have the Baseline role. Give the Background group the role Baseline in Import and group.")
                 return
             spec = bl.specs()
-            _ch, score = bl.auto() if bl.settings.method == "auto" else ({}, {})
+            _ch, score = bl.auto()
         finally:
             W.QApplication.restoreOverrideCursor()
         st = bl.settings
@@ -21165,15 +21204,15 @@ class BaselineView(W.QWidget):
                 it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                 t.setItem(r, 1, it)
                 cb = W.QComboBox()
-                auto_txt = (f"auto: {vc.spec_text(spec[l])}" if st.method == "auto" else f"all: {vc.spec_text(spec[l])}")
-                cb.addItem(auto_txt, "auto")
+                best = bl.auto()[0].get(l)
+                cb.addItem(f"optimised: {vc.spec_text(best)}" if best and st.method == "auto" else f"all: {vc.spec_text(spec[l])}", "auto")
                 for sp_ in vc.OVERRIDE_SPECS:
                     cb.addItem(vc.spec_text(sp_), sp_)
                 ov = (st.overrides or {}).get(l)
                 cb.setCurrentIndex(0 if not ov else max(cb.findData(ov), 0))
                 cb.currentIndexChanged.connect(lambda _i, lab_=l, box=cb: self.set_fit(lab_, box.currentData()))
                 t.setCellWidget(r, 2, cb)
-                sc = score.get(l)
+                sc = self.score_of(l, spec[l], score)
                 it = W.QTableWidgetItem("" if sc is None or not np.isfinite(sc) else f"{sc:.3g}")
                 it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                 t.setItem(r, 3, it)
@@ -21185,6 +21224,18 @@ class BaselineView(W.QWidget):
             self._busy = False
         self.plot()
 
+    def score_of(self, label, spec, auto_score):
+        """Cross-validation score of the fit in use for one isotope: the stored score when it is the automatic choice, else computed (cached)."""
+        bl = self.win.s.baseline
+        if bl.auto()[0].get(label) == spec and label in auto_score:
+            return auto_score[label]
+        key = (label, spec, bl.settings.seg_key(), len(self.seg.t))
+        cache = self.__dict__.setdefault("_scores", {})
+        if key not in cache:
+            r = vc.compare_baseline_methods(self.seg, [vc.parse_spec(spec)], [label])
+            cache[key] = float(r[0]["per_channel"][0]) if r else float("nan")
+        return cache[key]
+
     def pick_default(self, names):
         for want in ("44Ca", "238U", "28Si"):
             if want in names:
@@ -21195,6 +21246,11 @@ class BaselineView(W.QWidget):
         r = self.table.currentRow()
         it = self.table.item(r, 0) if r >= 0 else None
         return it.text() if it is not None else None
+
+    def _row_changed(self):
+        if not self._busy:
+            self._plotted = set()
+            self.plot()
 
     def set_fit(self, label, spec):
         if self._busy:
@@ -21213,7 +21269,101 @@ class BaselineView(W.QWidget):
         bl = self.win.s.baseline
         bl._auto = None
         bl._curve = None
+        self._opts.clear()
+        self.__dict__.pop("_scores", None)
         self.refresh()
+
+    # -- options for the selected isotope
+    def options(self, label):
+        """Every option scored for one isotope, best first: list of dict(spec, chi2, rel_pct, pred)."""
+        bl = self.win.s.baseline
+        key = (label, bl.settings.seg_key(), len(self.seg.t))
+        if key in self._opts:
+            return self._opts[key]
+        specs = list(dict.fromkeys(vc.AUTO_SPECS + vc.OVERRIDE_SPECS))
+        res = vc.compare_baseline_methods(self.seg, [vc.parse_spec(x) for x in specs], [label])
+        out = []
+        for sp_, r in zip(specs, res):
+            out.append(dict(spec=sp_, chi2=float(r["per_channel"][0]), rel_pct=float(r["rel_pct"]), pred=r["pred"][:, 0], obs=r["obs"][:, 0]))
+        out.sort(key=lambda o: (o["chi2"] if np.isfinite(o["chi2"]) else 1e30))
+        self._opts[key] = out
+        return out
+
+    def in_use(self, label):
+        return self.win.s.baseline.specs().get(label)
+
+    def fill_options(self, label):
+        opts = self.options(label)
+        use = self.in_use(label)
+        best = self.win.s.baseline.auto()[0].get(label)
+        self._busy = True
+        try:
+            t = self.opts
+            t.setRowCount(len(opts))
+            for r, o in enumerate(opts):
+                chk = W.QTableWidgetItem()
+                chk.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+                chk.setCheckState(CHECKED if o["spec"] in self._plotted else UNCHECKED)
+                chk.setData(Qt.ItemDataRole.UserRole, o["spec"])
+                t.setItem(r, 0, chk)
+                mark = ("\u25cf " if o["spec"] == use else "") + ("\u2605 " if o["spec"] == best else "")
+                for c, txt in ((1, mark + vc.spec_text(o["spec"])), (2, f"{o['chi2']:.3g}"), (3, f"{o['rel_pct']:.1f}")):
+                    it = W.QTableWidgetItem(txt)
+                    it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                    if o["spec"] == use:
+                        f = it.font()
+                        f.setBold(True)
+                        it.setFont(f)
+                    t.setItem(r, c, it)
+                if o["spec"] == use:
+                    t.selectRow(r)
+            t.resizeColumnsToContents()
+        finally:
+            self._busy = False
+
+    def _opt_ticked(self, item):
+        if self._busy or item.column() != 0:
+            return
+        sp_ = item.data(Qt.ItemDataRole.UserRole)
+        if item.checkState() == CHECKED:
+            self._plotted.add(sp_)
+        else:
+            self._plotted.discard(sp_)
+        self.plot()
+
+    def step(self, d):
+        lab = self.current()
+        if lab is None or self.seg is None:
+            return
+        opts = self.options(lab)
+        specs = [o["spec"] for o in opts]
+        use = self.in_use(lab)
+        i = specs.index(use) if use in specs else (0 if d > 0 else len(specs) - 1)
+        j = min(max(i + d, 0), len(specs) - 1)
+        self.set_fit(lab, specs[j])
+
+    def use_highlighted(self):
+        lab = self.current()
+        r = self.opts.currentRow()
+        if lab is None or r < 0:
+            return
+        self.set_fit(lab, self.opts.item(r, 0).data(Qt.ItemDataRole.UserRole))
+
+    def revert_one(self):
+        lab = self.current()
+        if lab is None:
+            return
+        bl = self.win.s.baseline
+        if bl.settings.method == "auto":
+            self.set_fit(lab, "auto")
+        else:
+            best = bl.auto()[0].get(lab)
+            self.set_fit(lab, best or "auto")
+
+    def revert_all(self):
+        self.win.s.set_baseline(overrides={})
+        self.refresh()
+        self.win.refresh_baseline_ui()
 
     # -- plot
     def plot(self):
@@ -21230,25 +21380,44 @@ class BaselineView(W.QWidget):
         c = seg.labels.index(lab)
         t0 = float(seg.t[0])
         y = seg.cps[:, c]
-        self.plt.plot((seg.t - t0) / 60.0, y, pen=None, symbol="o", symbolSize=4, symbolBrush=(150, 150, 150, 160), name="background means")
+        self.fill_options(lab)
+        spec = self.in_use(lab)
         tg = np.linspace(seg.t[0], seg.t[-1], 1500)
-        spec = bl.specs()[lab]
-        if self.cands.isChecked():
-            for k, sp_ in enumerate(vc.AUTO_SPECS):
-                d = vc.parse_spec(sp_)
-                try:
-                    yy = vc.fit_baseline_curve(d["method"], seg.t, seg.n, seg.cps[:, [c]], tg, d["degree"], d["smooth"], d["auto"])[:, 0]
-                except Exception:
-                    continue
-                self.plt.plot((tg - t0) / 60.0, yy, pen=pg.mkPen((200, 200, 200, 70), width=1), name=vc.spec_text(sp_))
-        d = vc.parse_spec(spec)
-        yy = vc.fit_baseline_curve(d["method"], seg.t, seg.n, seg.cps[:, [c]], tg, d["degree"], d["smooth"], d["auto"])[:, 0]
-        self.plt.plot((tg - t0) / 60.0, yy, pen=pg.mkPen(self.FAMILY[vc.spec_family(spec)], width=3), name=f"fit: {vc.spec_text(spec)}")
+        x = (tg - t0) / 60.0
+
+        def curve(sp_):
+            d = vc.parse_spec(sp_)
+            return vc.fit_baseline_curve(d["method"], seg.t, seg.n, seg.cps[:, [c]], tg, d["degree"], d["smooth"], d["auto"])[:, 0]
+        yy = curve(spec)
+        if self.band.isChecked():
+            o = next((o for o in self.options(lab) if o["spec"] == spec), None)
+            if o is not None:
+                sd = float(np.sqrt(np.nanmean((o["obs"] - o["pred"]) ** 2)))
+                lo, hi = pg.PlotDataItem(x, yy - sd), pg.PlotDataItem(x, yy + sd)
+                fill = pg.FillBetweenItem(lo, hi, brush=pg.mkBrush(*self.FAMILY[vc.spec_family(spec)], 60))
+                self.plt.addItem(fill)
+                self.plt.plot([], [], pen=pg.mkPen(*self.FAMILY[vc.spec_family(spec)], 120, width=6), name=f"\u00b11 sd of a held-out stretch ({sd:,.3g} cps)")
+        self.plt.plot((seg.t - t0) / 60.0, y, pen=None, symbol="o", symbolSize=4, symbolBrush=(150, 150, 150, 160), name="background means")
+        for k, sp_ in enumerate(sorted(self._plotted)):
+            if sp_ == spec:
+                continue
+            try:
+                self.plt.plot(x, curve(sp_), pen=pg.mkPen(self.OPTION_COLS[k % len(self.OPTION_COLS)], width=2), name=vc.spec_text(sp_))
+            except Exception:
+                pass
+        self.plt.plot(x, yy, pen=pg.mkPen(self.FAMILY[vc.spec_family(spec)], width=3), name=f"in use: {vc.spec_text(spec)}")
         self.plt.setLogMode(x=False, y=self.logy.isChecked())
         self.plt.setLabel("bottom", "minutes into the run")
         self.plt.setLabel("left", f"{lab} cps")
-        self.info.setText(f"{lab}: {vc.spec_text(spec)}. {len(seg.t)} background stretches from {seg.n_lines} lines, {int(seg.n.sum()):,} cycles kept, "
-                          f"{seg.n_dropped:,} cycles skipped (washout or spikes).")
+        o = next((o for o in self.options(lab) if o["spec"] == spec), None)
+        best = bl.auto()[0].get(lab)
+        txt = f"{lab}: in use {vc.spec_text(spec)}"
+        if o is not None:
+            txt += f", score {o['chi2']:.3g}, typical miss {o['rel_pct']:.1f}%"
+        if best and best != spec:
+            ob = next((q for q in self.options(lab) if q["spec"] == best), None)
+            txt += f". Optimised choice is {vc.spec_text(best)}" + (f" (score {ob['chi2']:.3g})" if ob else "")
+        self.info.setText(txt + f". {len(seg.t)} background stretches from {seg.n_lines} lines, {int(seg.n.sum()):,} cycles kept.")
 
 
 class QADialog(W.QDialog):
