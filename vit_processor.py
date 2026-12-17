@@ -5381,6 +5381,192 @@ def _register_library():
             MINERAL_RECIPES[n] = dict(high=hi, low=list(r["absent"][:3]))
 
 
+# --------------------------------------------------------------------------- identify the minerals of a map
+SMALL_PHASE_GROUPS = ("Accessory", "Ore and oxide")      # found one by one with high/low rules. The other groups fill most of a rock and are found by grouping
+_NOT_MEASURED = ("O", "H", "C", "F", "Cl", "B")
+
+
+def candidate_names(group=None):
+    return [n for n, r in MINERAL_LIB.items() if group is None or r["group"] == group]
+
+
+def name_candidates(present, strong, measured, candidates, comp_wt=None, top=4):
+    """Rank library minerals for a group of pixels. present: elements that are high in the group. strong: those clearly above the rest of the map.
+    measured: elements the map shows (the others cannot count for or against). comp_wt: {element: weight percent} when the map is quantified.
+    Returns [(name, score, why)] best first, score 0..1."""
+    out = []
+    for n in candidates:
+        r = MINERAL_LIB.get(n)
+        if r is None:
+            continue
+        key = [e for e in r["key"] if e in measured and e not in _NOT_MEASURED]
+        if not key:
+            continue
+        trace = [e for e in r["trace"] if e in measured]
+        absent = [e for e in r["absent"] if e in measured]
+        hit = [e for e in key if e in present]
+        s_key = len(hit) / len(key)
+        s_tr = (sum(e in present for e in trace) / len(trace)) if trace else s_key
+        viol = [e for e in absent if e in strong]
+        s_abs = 1.0 - (len(viol) / len(absent) if absent else 0.0)
+        known = set(key) | set(trace)
+        extra = [e for e in strong if e not in known and e not in _NOT_MEASURED]
+        s_ext = 1.0 - min(len(extra), 4) / 4.0
+        score = 0.55 * s_key + 0.10 * s_tr + 0.20 * s_abs + 0.15 * s_ext
+        if s_key < 0.5:
+            score *= 0.4
+        why = []
+        if hit:
+            why.append("has " + ", ".join(hit))
+        miss = [e for e in key if e not in present]
+        if miss:
+            why.append("lacks " + ", ".join(miss))
+        if viol:
+            why.append("should not show " + ", ".join(viol))
+        if extra:
+            why.append("unexplained " + ", ".join(extra[:3]))
+        if comp_wt:
+            w = r["wt"]
+            els = [e for e in set(list(key) + list(comp_wt)) if e in comp_wt and e not in _NOT_MEASURED]
+            if len(els) >= 3:
+                d = sum(abs(comp_wt.get(e, 0.0) - w.get(e, 0.0)) for e in els)
+                tot = max(sum(comp_wt.get(e, 0.0) for e in els), 1e-9)
+                s_comp = float(max(0.0, 1.0 - d / (tot + sum(w.get(e, 0.0) for e in els))))
+                score = 0.5 * score + 0.5 * s_comp
+                why.append(f"composition match {s_comp:.2f}")
+        out.append((n, float(min(max(score, 0.0), 1.0)), "; ".join(why)))
+    out.sort(key=lambda t: -t[1])
+    return out[:top]
+
+
+def _quantified_wt(sess, mask, elements):
+    """{element: weight percent} of a group of pixels from the ppm layers, when the map is quantified for at least three of them."""
+    out = {}
+    for e in elements:
+        try:
+            for lab in sess.element_labels(e):
+                if sess.is_quantified(lab):
+                    v = sess.ppm_map(lab)[mask]
+                    v = v[np.isfinite(v)]
+                    if v.size:
+                        out[e] = float(np.median(v)) / 1e4
+                    break
+        except Exception:
+            continue
+    return out if len(out) >= 3 else None
+
+
+def identify_minerals(sess, candidates, min_px=6, floor=1.0, progress=None, max_small_share=0.15):
+    """Propose the minerals of a map from the ticked library minerals.
+    Step 1, the small phases (accessory, ore and oxide minerals): each one is found with its high and low rules and its own automatic cutoffs,
+    most distinctive first, and a phase that would cover more than max_small_share of the map is left to step 2.
+    Step 2, the rest of the pixels: grouped by their composition and each group named from the ticked rock-forming minerals.
+    Pixels already in a saved mineral are left alone. Returns (proposals, notes). A proposal is a dict: name, mask, n, how, score, alts, text."""
+    say = progress or (lambda *_: None)
+    valid = sess.map.valid
+    taken = np.zeros(valid.shape, bool)
+    for ph in sess.phases.values():
+        taken |= ph.mask
+    free = valid & ~taken
+    nvalid = max(int(valid.sum()), 1)
+    props, notes = [], []
+    cands = [n for n in candidates if n in MINERAL_LIB]
+    small = [n for n in cands if MINERAL_LIB[n]["group"] in SMALL_PHASE_GROUPS]
+    matrix = [n for n in cands if MINERAL_LIB[n]["group"] not in SMALL_PHASE_GROUPS]
+    order = [n for n in MINERAL_RECIPES if n in small]
+    claimed = np.zeros(valid.shape, bool)
+    for i, n in enumerate(order):
+        say(f"Looking for {n}", 5 + 40 * i / max(len(order), 1))
+        rec = MINERAL_RECIPES[n]
+        rules = [(e, "high", None) for e in rec["high"]] + [(e, "low", None) for e in rec["low"]]
+        miss = sess.recipe_missing(rules)
+        if miss:
+            notes.append(f"{n}: needs {', '.join(miss)}, which this map does not have")
+            continue
+        try:
+            m = sess.recipe_mask(rules, free & ~claimed)
+        except ValueError as ex:
+            notes.append(f"{n}: {ex}")
+            continue
+        m = small_patches_removed(m, min_px)
+        if not m.any():
+            continue
+        if m.sum() > max_small_share * nvalid:
+            notes.append(f"{n}: the rules cover {100 * m.sum() / nvalid:.0f} % of the map, too widespread for a small phase, so it was left to the grouping step")
+            continue
+        claimed |= m
+        props.append(dict(name=n, mask=m, n=int(m.sum()), how="rules", score=0.8, alts=[], text="high: " + ", ".join(rec["high"]) + ("   low: " + ", ".join(rec["low"]) if rec["low"] else "")))
+    rest = free & ~claimed
+    if matrix and rest.sum() >= 60:
+        say("Grouping the remaining pixels", 50)
+        els = [e for e, _ in sess.informative_elements(floor, rest)]
+        if len(els) >= 2:
+            from sklearn.cluster import KMeans
+            from sklearn.metrics import silhouette_score
+            logs = {e: sess.element_log(e, floor) for e in els}
+            ok = rest.copy()
+            for e in els:
+                ok &= np.isfinite(logs[e])
+            X = np.stack([logs[e][ok] for e in els], axis=1).astype(np.float64)
+            wts = np.array([coherence_weight(spatial_coherence(logs[e], rest)) for e in els], float)
+            Z = (X - X.mean(0)) / np.where(X.std(0) == 0, 1, X.std(0)) * wts
+            rng = np.random.default_rng(0)
+            sub = Z[rng.choice(len(Z), min(len(Z), 4000), replace=False)]
+            kmax = int(min(max(len(matrix) + 1, 3), 10))
+            best_k, best_s = 2, -1.0
+            for k in range(2, kmax + 1):
+                say(f"Choosing the number of groups ({k} of {kmax})", 50 + 20 * (k - 2) / max(kmax - 1, 1))
+                lab_s = KMeans(k, n_init=3, random_state=0).fit_predict(sub)
+                if len(set(lab_s)) > 1:
+                    sc = float(silhouette_score(sub, lab_s))
+                    if sc > best_s + 0.02:
+                        best_k, best_s = k, sc
+            say("Naming the groups", 75)
+            fit = Z if len(Z) <= 200000 else Z[rng.choice(len(Z), 200000, replace=False)]
+            km = KMeans(best_k, n_init=5, random_state=0).fit(fit)
+            lab = np.full(valid.shape, -1, np.int16)
+            lab[ok] = km.predict(Z)
+            measured = set(sess.elements())
+            allmed = {e: float(np.nanmedian(logs[e][ok])) for e in els}
+            cuts = {e: sess.auto_cutoff(e) for e in els}
+            named = {}
+            for c in range(best_k):
+                m = (lab == c)
+                m = small_patches_removed(m, min_px) if m.sum() > min_px else m
+                if m.sum() < min_px:
+                    continue
+                present, strong = set(), set()
+                for e in els:
+                    med = float(np.nanmedian(logs[e][m]))
+                    d = med - allmed[e]
+                    hi = cuts[e] is not None and 10 ** med >= cuts[e]
+                    if hi or d >= 0.3:
+                        present.add(e)
+                    if d >= 0.5 and hi:
+                        strong.add(e)
+                comp = _quantified_wt(sess, m, [e for e in measured if e not in _NOT_MEASURED])
+                ranked = name_candidates(present, strong, measured, matrix, comp)
+                txt = "high: " + ", ".join(sorted(present, key=lambda e: -float(np.nanmedian(logs[e][m]) - allmed[e]))[:5])
+                if ranked and ranked[0][1] >= 0.35:
+                    nm, sc, why = ranked[0]
+                    alts = ranked[1:]
+                else:
+                    nm, sc, alts = f"Unknown {c + 1}", ranked[0][1] if ranked else 0.0, ranked
+                if nm in named:
+                    named[nm]["mask"] |= m
+                    named[nm]["n"] = int(named[nm]["mask"].sum())
+                    named[nm]["score"] = max(named[nm]["score"], sc)
+                else:
+                    named[nm] = dict(name=nm, mask=m.copy(), n=int(m.sum()), how="grouping", score=sc, alts=alts, text=txt)
+            props.extend(sorted(named.values(), key=lambda p: -p["n"]))
+        else:
+            notes.append("Fewer than two elements show real signal in what is left, so it could not be grouped")
+    elif matrix:
+        notes.append("Almost nothing is left after the small phases, so the rock-forming minerals were not looked for")
+    say("Done", 100)
+    return props, notes
+
+
 def auto_cutoff(arr, valid=None, bins=128, sep=0.6):
     """Default high/low cutoff for one element, in the units of arr.
 
