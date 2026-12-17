@@ -5492,7 +5492,8 @@ def identify_minerals(sess, candidates, min_px=6, floor=1.0, progress=None, max_
         if not m.any():
             continue
         if m.sum() > max_small_share * nvalid:
-            notes.append(f"{n}: the rules cover {100 * m.sum() / nvalid:.0f} % of the map, too widespread for a small phase, so it was left to the grouping step")
+            notes.append(f"{n}: the rules cover {100 * m.sum() / nvalid:.0f} % of the map, too widespread for a small phase, so it was named by the grouping step instead")
+            matrix.append(n)
             continue
         claimed |= m
         props.append(dict(name=n, mask=m, n=int(m.sum()), how="rules", score=0.8, alts=[], text="high: " + ", ".join(rec["high"]) + ("   low: " + ", ".join(rec["low"]) if rec["low"] else "")))
