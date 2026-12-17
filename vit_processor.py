@@ -14588,6 +14588,69 @@ def fit_table_height(tb, lo=1, hi=10):
     tb.updateGeometry()
 
 
+class Switch(W.QAbstractButton):
+    """A small on/off slider. Behaves like a checkbox: isChecked, setChecked, toggled."""
+
+    def __init__(self, checked=False):
+        super().__init__()
+        self.setCheckable(True)
+        self.setChecked(checked)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(W.QSizePolicy.Policy.Fixed, W.QSizePolicy.Policy.Fixed)
+
+    def sizeHint(self):
+        return QtCore.QSize(38, 20)
+
+    def paintEvent(self, _e):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        on = self.isChecked()
+        w, h = self.width(), self.height()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QtGui.QColor(52, 168, 83) if on else QtGui.QColor(175, 175, 175))
+        p.drawRoundedRect(QtCore.QRectF(1, 1, w - 2, h - 2), (h - 2) / 2, (h - 2) / 2)
+        d = h - 6
+        x = w - 3 - d if on else 3
+        p.setBrush(QtGui.QColor(255, 255, 255))
+        p.drawEllipse(QtCore.QRectF(x, 3, d, d))
+        p.end()
+
+    def link(self, other):
+        """Keep two switches in step (one in the side panel, one in the main window)."""
+        def follow(src, dst):
+            src.toggled.connect(lambda on: dst.setChecked(on) if dst.isChecked() != on else None)   # a switch only signals when it changes, so this cannot loop
+        follow(self, other)
+        follow(other, self)
+        other.setChecked(self.isChecked())
+
+
+class FillView(W.QWidget):
+    """Replace null, shown in the main window in place of the map: the on/off switch and every setting."""
+
+    def __init__(self, win):
+        super().__init__()
+        v = W.QVBoxLayout(self)
+        v.setContentsMargins(8, 4, 8, 4)
+        r = W.QHBoxLayout()
+        t = W.QLabel("<b>Replace null</b>")
+        r.addWidget(t)
+        self.sw = Switch(True)
+        r.addWidget(self.sw)
+        r.addStretch(1)
+        bb = W.QPushButton("Back to map")
+        bb.clicked.connect(lambda: win.show_fill_view(False))
+        r.addWidget(bb)
+        v.addLayout(r)
+        note = W.QLabel("Gaps (null pixels) are filled from the pixels around them. With the switch on, the gaps are filled automatically after every map "
+                        "build, in all layers. Use the buttons to fill or undo by hand.")
+        note.setWordWrap(True)
+        v.addWidget(note)
+        body = win._fill_widget()
+        body.setMaximumWidth(460)
+        v.addWidget(body)
+        v.addStretch(1)
+
+
 class CheckList(W.QWidget):
     changed = QtCore.pyqtSignal()
 
@@ -21215,8 +21278,10 @@ class BaselineView(W.QWidget):
         v = W.QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         r = W.QHBoxLayout()
-        self.title = W.QLabel("<b>Baseline fits</b>")
+        self.title = W.QLabel("<b>Subtract baseline</b>")
         r.addWidget(self.title)
+        self.sw = Switch(False)
+        r.addWidget(self.sw)
         r.addStretch(1)
         self.band = W.QCheckBox("uncertainty band")
         self.band.setToolTip("The typical miss of one background stretch: the spread (1 sd) between each stretch's mean and the curve fitted without it. "
@@ -21235,6 +21300,10 @@ class BaselineView(W.QWidget):
         bb.clicked.connect(lambda: win.show_baseline_view(False))
         r.addWidget(bb)
         v.addLayout(r)
+        self.note = W.QLabel("")
+        self.note.setWordWrap(True)
+        win.bl_lbl = self.note
+        v.addWidget(self.note)
         c = W.QHBoxLayout()
         self.c_method = W.QComboBox()
         for _m, lab in vc.BASELINE_METHODS:
@@ -21258,7 +21327,7 @@ class BaselineView(W.QWidget):
             c.addWidget(wdg)
         c.addWidget(self.c_rej)
         self.c_auto = W.QCheckBox("preferred skip for each isotope")
-        self.c_auto.setToolTip("Step 1: choose the skip at the start separately for each isotope (the value marked * in its list, found by cross-validation). "
+        self.c_auto.setToolTip("Step 1: choose the skip at the start separately for each isotope (found by cross-validation). "
                                "Off: every isotope uses the skip set here")
         c.addWidget(self.c_auto)
         c.addStretch(1)
@@ -26376,6 +26445,7 @@ class MainWindow(W.QMainWindow):
         self.hover_lbl = W.QLabel("")
         self.statusBar().addPermanentWidget(self.hover_lbl)
         self.statusBar().setSizeGripEnabled(True)
+        self._link_switches()
 
     # -- Import & group tab
     def _data_panel(self):
@@ -26400,7 +26470,6 @@ class MainWindow(W.QMainWindow):
         self._resort = False
         v.addWidget(self.groups, 2)
         self.line_count = W.QLabel("")
-        v.addWidget(self.line_count)
 
         g = W.QWidget()
         gv = W.QVBoxLayout(g)
@@ -26452,7 +26521,8 @@ class MainWindow(W.QMainWindow):
         v.addLayout(lr)
         v.addWidget(g)
 
-        v.addWidget(W.QLabel("Channels to keep"))
+        self.chan_title = W.QLabel("Channels to keep")
+        v.addWidget(self.chan_title)
         r = W.QHBoxLayout()
         r.addWidget(W.QLabel("Preset"))
         self.preset_box = W.QComboBox()
@@ -26470,23 +26540,16 @@ class MainWindow(W.QMainWindow):
         self.chan_list.changed.connect(self.update_chan_count)
         self.chan_list.changed.connect(self._chan_changed_for_baseline)
         v.addWidget(self.chan_list, 4)
-        self.chan_count = W.QLabel("")
-        v.addWidget(self.chan_count)
         v.addWidget(self._baseline_widget())
-        fill_body = self._fill_widget()
-        fill_body.setVisible(False)
-        hr = W.QHBoxLayout()
-        hr.setContentsMargins(0, 0, 0, 0)
-        hr.addWidget(self._section_title("Replace null", self.fill_auto, self.fill_auto.toolTip()), 1)
+        self.fill_auto = Switch(True)
+        self.fill_auto.setToolTip("Fill gaps automatically after every map build, in all layers, with the settings in the main window")
         self.fill_arrow = W.QToolButton()
         self.fill_arrow.setArrowType(Qt.ArrowType.RightArrow)
         self.fill_arrow.setCheckable(True)
         self.fill_arrow.setAutoRaise(True)
-        self.fill_arrow.setToolTip("Show the settings")
-        self.fill_arrow.toggled.connect(lambda on: (fill_body.setVisible(on), self.fill_arrow.setArrowType(Qt.ArrowType.DownArrow if on else Qt.ArrowType.RightArrow)))
-        hr.addWidget(self.fill_arrow)
-        v.addLayout(hr)
-        v.addWidget(fill_body)
+        self.fill_arrow.setToolTip("Show the settings in the main window")
+        self.fill_arrow.toggled.connect(self.show_fill_view)
+        v.addWidget(self._option_row("Replace null", self.fill_auto, self.fill_arrow))
         self.build_btn = W.QPushButton("Build map")
         self.build_btn.setObjectName("primary")
         self.build_btn.clicked.connect(self.build_map)
@@ -26496,98 +26559,44 @@ class MainWindow(W.QMainWindow):
 
     @staticmethod
     def _section_title(text, chk=None, tip=""):
-        """A bold section name for an option whose settings open under an arrow. With chk, a grey on/off note follows the name."""
-        box = W.QWidget()
-        h = W.QHBoxLayout(box)
-        h.setContentsMargins(0, 0, 0, 0)
+        """A bold section name."""
         lab = W.QLabel(text)
         f = lab.font()
         f.setBold(True)
         lab.setFont(f)
         if tip:
             lab.setToolTip(tip)
-        h.addWidget(lab)
-        if chk is not None:
-            note = W.QLabel("")
-            note.setStyleSheet("color: gray;")
-            chk.toggled.connect(lambda on, n=note: n.setText("on" if on else "off"))
-            note.setText("on" if chk.isChecked() else "off")
-            h.addWidget(note)
+        return lab
+
+    def _option_row(self, text, switch, arrow):
+        """One option of the Import tab: bold name, on/off slider, and an arrow that opens the settings in the main window."""
+        box = W.QWidget()
+        h = W.QHBoxLayout(box)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.addWidget(self._section_title(text, tip=switch.toolTip()))
         h.addStretch(1)
+        h.addWidget(switch)
+        h.addWidget(arrow)
         return box
 
     def _baseline_widget(self):
-        """Baseline from the Background lines: the controls, built once for the Import tab."""
-        box = W.QWidget()
-        bv = W.QVBoxLayout(box)
-        bv.setContentsMargins(0, 0, 0, 0)
-        self.bl_chk = W.QCheckBox("Subtract the baseline")
+        """Baseline from the Background lines: an on/off slider and an arrow. The settings and the fits open in the main window."""
+        self.bl_chk = Switch(False)
         self.bl_chk.setToolTip("For files that were not background-subtracted by the instrument. The Background lines are averaged per stretch, a curve "
                                "is fitted through them against time, and it is taken off every cycle. Counts may go negative, which keeps low channels unbiased")
-        hr = W.QHBoxLayout()
-        hr.setContentsMargins(0, 0, 0, 0)
-        hr.addWidget(self._section_title("Subtract baseline", self.bl_chk, self.bl_chk.toolTip()), 1)
         self.bl_arrow = W.QToolButton()
         self.bl_arrow.setArrowType(Qt.ArrowType.RightArrow)
         self.bl_arrow.setCheckable(True)
         self.bl_arrow.setAutoRaise(True)
-        hr.addWidget(self.bl_arrow)
-        bv.addLayout(hr)
-        body = W.QWidget()
-        f = W.QFormLayout(body)
-        f.setContentsMargins(0, 0, 0, 0)
-        f.addRow(self.bl_chk)
-        self.bl_method = W.QComboBox()
-        for _m, lab in vc.BASELINE_METHODS:
-            self.bl_method.addItem(lab)
-        self.bl_method.setCurrentIndex([m for m, _l in vc.BASELINE_METHODS].index(vc.BaselineSettings().method))
-        self.bl_flex = W.QDoubleSpinBox()
-        self.bl_flex.setRange(0.0, 1.0)
-        self.bl_flex.setSingleStep(0.1)
-        self.bl_flex.setValue(vc.BaselineSettings().smooth)
-        self.bl_flex.setToolTip("0 is stiff, 1 follows every background stretch (smoothing spline and local linear fit)")
-        self.bl_auto = W.QCheckBox("auto stiffness (smoothing spline)")
-        self.bl_deg = W.QSpinBox()
-        self.bl_deg.setRange(2, 8)
-        self.bl_deg.setValue(vc.BaselineSettings().degree)
-        self.bl_skip = W.QDoubleSpinBox()
-        self.bl_skip.setRange(0.0, 10.0)
-        self.bl_skip.setSingleStep(0.25)
-        self.bl_skip.setSuffix(" s")
-        self.bl_skip.setValue(vc.BaselineSettings().skip_s)
-        self.bl_skip.setToolTip("Dropped from the start of every Background stretch, where the line before it is still washing out")
-        self.bl_rej = W.QCheckBox("drop spikes in the background")
-        self.bl_rej.setChecked(True)
-        f.addRow("Fit", self.bl_method)
-        f.addRow("Flexibility", self.bl_flex)
-        f.addRow("", self.bl_auto)
-        f.addRow("Degree", self.bl_deg)
-        f.addRow("Skip at start", self.bl_skip)
-        f.addRow("", self.bl_rej)
-        self.bl_show = W.QPushButton("Show fits in the main window")
-        self.bl_show.setCheckable(True)
-        self.bl_show.setToolTip("Replace the map by the baseline fits: the fit chosen for each ticked isotope, with the Background means")
-        self.bl_show.toggled.connect(self.show_baseline_view)
-        f.addRow("", self.bl_show)
-        self.bl_lbl = W.QLabel("")
-        self.bl_lbl.setWordWrap(True)
-        f.addRow(self.bl_lbl)
-        body.setVisible(False)
-        bv.addWidget(body)
-        self.bl_arrow.toggled.connect(lambda on: (body.setVisible(on), self.bl_arrow.setArrowType(Qt.ArrowType.DownArrow if on else Qt.ArrowType.RightArrow)))
-        for w in (self.bl_chk, self.bl_auto, self.bl_rej):
-            w.toggled.connect(lambda _x: self.baseline_changed())
-        self.bl_method.currentIndexChanged.connect(lambda _i: self.baseline_changed())
-        for w in (self.bl_flex, self.bl_deg, self.bl_skip):
-            w.valueChanged.connect(lambda _x: self.baseline_changed())
-        return box
+        self.bl_arrow.setToolTip("Show the baseline fits and settings in the main window")
+        self.bl_arrow.toggled.connect(self.show_baseline_view)
+        self.bl_chk.toggled.connect(lambda _x: self.baseline_changed())
+        return self._option_row("Subtract baseline", self.bl_chk, self.bl_arrow)
 
     def baseline_changed(self):
         if getattr(self, "_bl_busy", False):
             return
-        meth = vc.BASELINE_METHODS[self.bl_method.currentIndex()][0]
-        self.s.set_baseline(enabled=self.bl_chk.isChecked(), method=meth, smooth=float(self.bl_flex.value()), auto=self.bl_auto.isChecked(),
-                            degree=int(self.bl_deg.value()), skip_s=float(self.bl_skip.value()), reject=self.bl_rej.isChecked())
+        self.s.set_baseline(enabled=self.bl_chk.isChecked())
         self.refresh_baseline_ui()
         if self.centre_stack.currentWidget() is self.bl_view:
             self.bl_view.refresh()
@@ -26599,12 +26608,6 @@ class MainWindow(W.QMainWindow):
         try:
             if self.bl_chk.isChecked() != st.enabled:
                 self.bl_chk.setChecked(st.enabled)
-            self.bl_method.setCurrentIndex([m for m, _l in vc.BASELINE_METHODS].index(st.method))
-            self.bl_flex.setValue(st.smooth)
-            self.bl_auto.setChecked(st.auto)
-            self.bl_deg.setValue(st.degree)
-            self.bl_skip.setValue(st.skip_s)
-            self.bl_rej.setChecked(st.reject)
         finally:
             self._bl_busy = False
         nbg = sum(vc.is_background_line(i) for i in (self.s.infos or []))
@@ -26613,7 +26616,8 @@ class MainWindow(W.QMainWindow):
             txt += " Rebuild the map to apply."
         if st.enabled and nbg:
             txt += " Learn the interference corrections again after switching the baseline on or off."
-        self.bl_lbl.setText(txt)
+        if getattr(self, "bl_lbl", None) is not None:
+            self.bl_lbl.setText(txt)
 
     def prepare_baseline(self):
         """Reduce the Background lines before a build so the progress shows here and not as a stall inside the first line read."""
@@ -26626,32 +26630,45 @@ class MainWindow(W.QMainWindow):
             bl.curve()
         finally:
             W.QApplication.restoreOverrideCursor()
-        self.bl_lbl.setText(bl.note)
+        if getattr(self, "bl_lbl", None) is not None:
+            self.bl_lbl.setText(bl.note)
+
+    def _link_switches(self):
+        """The slider in the side panel and the one in the main window page are the same setting."""
+        for panel_sw, pg_ in ((self.bl_chk, self.bl_view), (self.fill_auto, self.fill_view)):
+            panel_sw.link(pg_.sw)
+            pg_.sw.setToolTip(panel_sw.toolTip())
+
+    def _centre_to(self, page):
+        """Show a page in the main window in place of the map. The side panel is hidden while one is open and comes back with the map."""
+        cur = self.centre_stack.currentWidget()
+        if page is not self.vsplit and cur is self.vsplit:
+            self._panel_was_hidden = self.panel_btn.isChecked()
+            self.panel_btn.setChecked(True)
+        elif page is self.vsplit and cur is not self.vsplit and not getattr(self, "_panel_was_hidden", False):
+            self.panel_btn.setChecked(False)
+        self.centre_stack.setCurrentWidget(page)
+        for arrow, pg_ in ((self.bl_arrow, getattr(self, "bl_view", None)), (self.fill_arrow, getattr(self, "fill_view", None))):
+            want = page is pg_
+            if arrow.isChecked() != want:
+                arrow.blockSignals(True)
+                arrow.setChecked(want)
+                arrow.blockSignals(False)
 
     @safe
     def show_baseline_view(self, on=True):
-        """Show the baseline fits in place of the map (on) or go back to the map."""
+        """Show the baseline fits and settings in place of the map (on) or go back to the map."""
         on = bool(on)
+        if on and (self.s.source is None or not self.s.infos):
+            self._centre_to(self.vsplit)
+            raise ValueError("Open a .vit file first")
+        self._centre_to(self.bl_view if on else self.vsplit)
         if on:
-            if self.s.source is None or not self.s.infos:
-                self.bl_show.blockSignals(True)
-                self.bl_show.setChecked(False)
-                self.bl_show.blockSignals(False)
-                raise ValueError("Open a .vit file first")
-            if self.centre_stack.currentWidget() is not self.bl_view:
-                self._panel_was_hidden = self.panel_btn.isChecked()
-                self.panel_btn.setChecked(True)               # hide the tabs: the fits get the whole window
-            self.centre_stack.setCurrentWidget(self.bl_view)
             self.bl_view.refresh()
-        else:
-            if self.centre_stack.currentWidget() is self.bl_view and not getattr(self, "_panel_was_hidden", False):
-                self.panel_btn.setChecked(False)
-            self.centre_stack.setCurrentWidget(self.vsplit)
-        if self.bl_show.isChecked() != on:
-            self.bl_show.blockSignals(True)
-            self.bl_show.setChecked(on)
-            self.bl_show.blockSignals(False)
-        self.bl_show.setText("Back to the map" if on else "Show fits in the main window")
+
+    def show_fill_view(self, on=True):
+        """Show the Replace null settings in place of the map (on) or go back to the map."""
+        self._centre_to(self.fill_view if on else self.vsplit)
 
     def _fill_widget(self):
         """Replace null (fill gaps): the controls, built once for the Import tab."""
@@ -26681,10 +26698,6 @@ class MainWindow(W.QMainWindow):
         r.addWidget(self.fill_y)
         r.addWidget(W.QLabel("pixels"))
         r.addStretch(1)
-        self.fill_auto = W.QCheckBox("Replace null after every map build")
-        self.fill_auto.setToolTip("Fill gaps automatically after every map build, in all layers, with the settings under the arrow")
-        self.fill_auto.setChecked(True)
-        gf.addRow(self.fill_auto)
         gf.addRow("Method", self.fill_method)
         gf.addRow("Shape", self.fill_shape)
         gf.addRow("Window", r)
@@ -26759,6 +26772,8 @@ class MainWindow(W.QMainWindow):
         self.centre_stack.addWidget(self.vsplit)
         self.bl_view = BaselineView(self)
         self.centre_stack.addWidget(self.bl_view)
+        self.fill_view = FillView(self)
+        self.centre_stack.addWidget(self.fill_view)
         v.addWidget(self.centre_stack, 1)
         self.view.hovered.connect(self.on_hover)
         self.view.vb.shapeFinished.connect(self.on_shape)
@@ -27051,8 +27066,8 @@ class MainWindow(W.QMainWindow):
                 self.tabs.setCurrentIndex(i)
 
     def on_tab_changed(self, _i=0):
-        if hasattr(self, "bl_view") and self.centre_stack.currentWidget() is self.bl_view and self.tab_name() != "Import && group":
-            self.show_baseline_view(False)
+        if hasattr(self, "fill_view") and self.centre_stack.currentWidget() is not self.vsplit and self.tab_name() != "Import && group":
+            self._centre_to(self.vsplit)
         sp = self.disp_layer.spec()
         if (self.tabs.tabText(self.tabs.currentIndex()) == "Minerals" and self.min_match.isChecked() and sp
                 and not sp.startswith("mineral:") and self.disp_mode.currentIndex() == 0):
@@ -27567,7 +27582,8 @@ class MainWindow(W.QMainWindow):
             W.QApplication.restoreOverrideCursor()
         self.project_path = None
         self._remember(p)
-        self.file_lbl.setText(os.path.basename(p))
+        self._file_name = os.path.basename(p)
+        self._show_file_text()
         self._group_order = []
         self.interf_panel.reset()
         self.cand = self.preview = self.cluster_labels = None
@@ -27666,6 +27682,7 @@ class MainWindow(W.QMainWindow):
         nm = sum(1 for i in self.s.infos if i.role == "sample" and i.use)
         nb = sum(1 for i in self.s.infos if i.role == "baseline" and i.use)
         self.line_count.setText(f"{nm} sample lines, {ns} standard lines" + (f", {nb} baseline lines" if nb else ""))
+        self._show_file_text()
         self.refresh_groups()
         if hasattr(self, "imp_rm"):
             cur = self.imp_rm.currentText()
@@ -27845,9 +27862,14 @@ class MainWindow(W.QMainWindow):
         if hasattr(self, "bl_view") and self.centre_stack.currentWidget() is self.bl_view:
             QtCore.QTimer.singleShot(0, self.bl_view.refresh)
 
+    def _show_file_text(self):
+        name = getattr(self, "_file_name", "")
+        counts = self.line_count.text()
+        self.file_lbl.setText(f"{name} ({counts})" if name and counts else name or "no file")
+
     def update_chan_count(self):
         n = len(self.chan_list.checked())
-        self.chan_count.setText(f"{n} of {len(self.chan_list.items())} channels kept")
+        self.chan_title.setText(f"Channels to keep ({n} of {len(self.chan_list.items())} channels kept)")
 
     # ------------------------------------------------------------------ build
     @safe
@@ -27897,8 +27919,8 @@ class MainWindow(W.QMainWindow):
 
     def after_build(self, plan, stay=False):
         s, g = self.s, self.s.map.geom
-        if hasattr(self, "bl_view") and self.centre_stack.currentWidget() is self.bl_view:
-            self.show_baseline_view(False)
+        if hasattr(self, "fill_view") and self.centre_stack.currentWidget() is not self.vsplit:
+            self._centre_to(self.vsplit)
         self.auto_fill()
         self.cand = self.preview = self.cluster_labels = None
         self.outlines = []
@@ -30239,7 +30261,8 @@ class MainWindow(W.QMainWindow):
         self._save_compact = compact
         self._save_embed = embed
         self._remember(p)
-        self.file_lbl.setText(os.path.basename(p))
+        self._file_name = os.path.basename(p)
+        self._show_file_text()
         self.statusBar().showMessage(f"Saved {p} ({os.path.getsize(p) / 1e6:.1f} MB, {'compact' if compact else 'exact'}{', with .vit' if embed else ''}) "
                                      f"in {time.perf_counter() - t0:.1f} s")
 
@@ -30285,7 +30308,8 @@ class MainWindow(W.QMainWindow):
             dlg.close()
         self.project_path = p
         self._remember(p)
-        self.file_lbl.setText(os.path.basename(p))
+        self._file_name = os.path.basename(p)
+        self._show_file_text()
         self._group_order = []
         self.chan_list.set_items(list(self.s.labels), list(self.s.labels))
         self.update_chan_count()
