@@ -27997,7 +27997,7 @@ class MainWindow(W.QMainWindow):
                            ("Pb206/Pb204", ("206Pb", "204Pb"))):
             if all(n in have for n in need):
                 self.quick.addItem(expr)
-                self.quick_names[expr] = "ratio " + "/".join(need)      # each preset has its own name, e.g. "ratio 206Pb/238U"
+                self.quick_names[expr] = "/".join(need)      # each preset has its own name, e.g. 206Pb/238U
         # zircon: everything that is not oxygen, as one sum (Si isotopes + Zr and Hf totals)
         zr = [l for l in ("28Si", "29Si") if l in have] + [l for l in ("Zr_total", "Hf_total") if l in have]
         if "Zr_total" in have and "Hf_total" in have and len(zr) >= 3:
