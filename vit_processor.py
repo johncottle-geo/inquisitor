@@ -1043,6 +1043,15 @@ class BaselineSettings:
                 tuple(sorted((str(k), str(v)) for k, v in (self.overrides or {}).items())))
 
 
+def app_version():
+    """The release this copy came from (manifest.json next to the script, written by the update shell), or an empty string."""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "manifest.json"), "r", encoding="utf-8") as f:
+            return str(json.load(f).get("version", ""))
+    except Exception:
+        return ""
+
+
 def looks_like_background(info):
     """A line the instrument wrote for the gas blank: image or line name 'Background'."""
     return (str(info.image_name).strip().lower() == "background" or str(info.line_name).strip().lower().startswith("background"))
@@ -25842,7 +25851,7 @@ class CalibratePage(W.QScrollArea):
 class MainWindow(W.QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Vitesse ToF map processor")
+        self.setWindowTitle("Vitesse ToF map processor" + (f"  (version {app_version()})" if app_version() else ""))
         scr = QtGui.QGuiApplication.primaryScreen()
         if scr is not None:
             g = scr.availableGeometry()
@@ -27436,7 +27445,9 @@ class MainWindow(W.QMainWindow):
     def auto_roles(self):
         for i in self.s.infos:
             i.manual = False
-            if vc.STD_PATTERN.search(f"{i.line_name} {i.image_name}"):
+            if vc.looks_like_background(i):
+                i.role, i.rm = "baseline", ""
+            elif vc.STD_PATTERN.search(f"{i.line_name} {i.image_name}"):
                 i.role, i.rm = "standard", i.image_name.strip()
             else:
                 i.role, i.rm = "sample", ""
