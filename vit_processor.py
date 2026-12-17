@@ -26435,19 +26435,19 @@ class MainWindow(W.QMainWindow):
         g.setVisible(False)
         self.lines_chk = W.QCheckBox("Edit individual lines")
         self.lines_chk.setChecked(False)
-        self.lines_chk.setToolTip("Tick to change single lines (use, role, reference material). The arrow shows the table")
+        self.lines_chk.setToolTip("Change single lines (use, role, reference material). The arrow shows the table")
         self.lines_group = self.lines_chk
         g.setEnabled(False)
         self.lines_chk.toggled.connect(g.setEnabled)
         lr = W.QHBoxLayout()
         lr.setContentsMargins(0, 0, 0, 0)
-        lr.addWidget(self.lines_chk, 1)
+        lr.addWidget(self._section_title("Edit individual lines", tip=self.lines_chk.toolTip()), 1)
         self.lines_arrow = W.QToolButton()
         self.lines_arrow.setArrowType(Qt.ArrowType.RightArrow)
         self.lines_arrow.setCheckable(True)
         self.lines_arrow.setAutoRaise(True)
         self.lines_arrow.setToolTip("Show the lines")
-        self.lines_arrow.toggled.connect(lambda on: (g.setVisible(on), self.lines_arrow.setArrowType(Qt.ArrowType.DownArrow if on else Qt.ArrowType.RightArrow)))
+        self.lines_arrow.toggled.connect(lambda on: (self.lines_chk.setChecked(on), g.setVisible(on), self.lines_arrow.setArrowType(Qt.ArrowType.DownArrow if on else Qt.ArrowType.RightArrow)))
         lr.addWidget(self.lines_arrow)
         v.addLayout(lr)
         v.addWidget(g)
@@ -26477,7 +26477,7 @@ class MainWindow(W.QMainWindow):
         fill_body.setVisible(False)
         hr = W.QHBoxLayout()
         hr.setContentsMargins(0, 0, 0, 0)
-        hr.addWidget(self.fill_auto, 1)
+        hr.addWidget(self._section_title("Replace null", self.fill_auto, self.fill_auto.toolTip()), 1)
         self.fill_arrow = W.QToolButton()
         self.fill_arrow.setArrowType(Qt.ArrowType.RightArrow)
         self.fill_arrow.setCheckable(True)
@@ -26494,17 +26494,39 @@ class MainWindow(W.QMainWindow):
         w.setMinimumWidth(320)
         return w
 
+    @staticmethod
+    def _section_title(text, chk=None, tip=""):
+        """A bold section name for an option whose settings open under an arrow. With chk, a grey on/off note follows the name."""
+        box = W.QWidget()
+        h = W.QHBoxLayout(box)
+        h.setContentsMargins(0, 0, 0, 0)
+        lab = W.QLabel(text)
+        f = lab.font()
+        f.setBold(True)
+        lab.setFont(f)
+        if tip:
+            lab.setToolTip(tip)
+        h.addWidget(lab)
+        if chk is not None:
+            note = W.QLabel("")
+            note.setStyleSheet("color: gray;")
+            chk.toggled.connect(lambda on, n=note: n.setText("on" if on else "off"))
+            note.setText("on" if chk.isChecked() else "off")
+            h.addWidget(note)
+        h.addStretch(1)
+        return box
+
     def _baseline_widget(self):
         """Baseline from the Background lines: the controls, built once for the Import tab."""
         box = W.QWidget()
         bv = W.QVBoxLayout(box)
         bv.setContentsMargins(0, 0, 0, 0)
-        self.bl_chk = W.QCheckBox("Subtract baseline (Background lines)")
+        self.bl_chk = W.QCheckBox("Subtract the baseline")
         self.bl_chk.setToolTip("For files that were not background-subtracted by the instrument. The Background lines are averaged per stretch, a curve "
                                "is fitted through them against time, and it is taken off every cycle. Counts may go negative, which keeps low channels unbiased")
         hr = W.QHBoxLayout()
         hr.setContentsMargins(0, 0, 0, 0)
-        hr.addWidget(self.bl_chk, 1)
+        hr.addWidget(self._section_title("Subtract baseline", self.bl_chk, self.bl_chk.toolTip()), 1)
         self.bl_arrow = W.QToolButton()
         self.bl_arrow.setArrowType(Qt.ArrowType.RightArrow)
         self.bl_arrow.setCheckable(True)
@@ -26514,6 +26536,7 @@ class MainWindow(W.QMainWindow):
         body = W.QWidget()
         f = W.QFormLayout(body)
         f.setContentsMargins(0, 0, 0, 0)
+        f.addRow(self.bl_chk)
         self.bl_method = W.QComboBox()
         for _m, lab in vc.BASELINE_METHODS:
             self.bl_method.addItem(lab)
@@ -26658,9 +26681,10 @@ class MainWindow(W.QMainWindow):
         r.addWidget(self.fill_y)
         r.addWidget(W.QLabel("pixels"))
         r.addStretch(1)
-        self.fill_auto = W.QCheckBox("Replace null")
+        self.fill_auto = W.QCheckBox("Replace null after every map build")
         self.fill_auto.setToolTip("Fill gaps automatically after every map build, in all layers, with the settings under the arrow")
         self.fill_auto.setChecked(True)
+        gf.addRow(self.fill_auto)
         gf.addRow("Method", self.fill_method)
         gf.addRow("Shape", self.fill_shape)
         gf.addRow("Window", r)
