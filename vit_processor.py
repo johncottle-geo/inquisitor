@@ -5210,6 +5210,177 @@ MINERAL_COLORS = {
 }
 
 
+# --------------------------------------------------------------------------- the mineral library
+# One record per mineral: group, ideal (or typical) formula, the elements that mark it, a colour. Weight percent, the oxide total
+# (what a probe would add up to: hydrous and carbonate phases fall below 100) and an internal standard are worked out from the formula,
+# so there is nothing to keep in step by hand. Solid solutions carry a typical composition (olivine Fo90, plagioclase An30 and so on).
+# Formula: elements with optional atom counts, groups in brackets, for example "K Al Si3 O8" or "Ca Mg (C O3)2".
+_LIB_EXTRA_MASS = {"H": 1.008, "C": 12.011, "F": 18.998, "Cl": 35.45, "As": 74.922, "Sb": 121.76, "Bi": 208.98, "Ag": 107.87,
+                   "Au": 196.97, "Te": 127.6, "Se": 78.97, "Pt": 195.08}
+_LIB_TOKEN = re.compile(r"\(|\)(\d*\.?\d*)|([A-Z][a-z]?)(\d*\.?\d*)")
+
+
+def parse_formula(text):
+    """'Ca Mg (C O3)2' -> {'Ca': 1, 'Mg': 1, 'C': 2, 'O': 6}. Atom counts may be decimals (solid solutions)."""
+    stack = [{}]
+    for m in _LIB_TOKEN.finditer(text.replace(" ", "")):
+        if m.group(0) == "(":
+            stack.append({})
+        elif m.group(0).startswith(")"):
+            grp = stack.pop()
+            k = float(m.group(1) or 1)
+            for e, n in grp.items():
+                stack[-1][e] = stack[-1].get(e, 0.0) + n * k
+        else:
+            e, n = m.group(2), float(m.group(3) or 1)
+            stack[-1][e] = stack[-1].get(e, 0.0) + n
+    return stack[0]
+
+
+# name, group, formula, key elements, trace elements that usually come with it, elements that should be absent ("" = chosen automatically)
+_MINERAL_ROWS = (
+    # ---- rock-forming silicates and quartz
+    ("Quartz", "Rock-forming", "Si O2", "Si", "", "Al K Na Ca Fe Mg P"),
+    ("K-feldspar", "Rock-forming", "K Al Si3 O8", "K Al Si", "Na Ba Rb Sr Cs", "Fe Mg Ti P"),
+    ("Albite", "Rock-forming", "Na Al Si3 O8", "Na Al Si", "Sr K Ca Ga", "Fe Mg Ti P"),
+    ("Plagioclase (intermediate)", "Rock-forming", "Na0.7 Ca0.3 Al1.3 Si2.7 O8", "Na Ca Al Si", "Sr K Eu Ba", "Fe Mg P"),
+    ("Anorthite", "Rock-forming", "Ca Al2 Si2 O8", "Ca Al Si", "Sr Na Eu", "K Fe Mg P"),
+    ("Nepheline", "Rock-forming", "Na0.75 K0.25 Al Si O4", "Na Al Si", "K Ca", "Fe Mg Ti P"),
+    ("Leucite", "Rock-forming", "K Al Si2 O6", "K Al Si", "Rb Cs Na", "Fe Mg Ca P"),
+    ("Muscovite", "Rock-forming", "K Al3 Si3 O12 H2", "K Al Si", "Rb Cs Mg Fe Na Ba Ti", "Ca P"),
+    ("Paragonite", "Rock-forming", "Na Al3 Si3 O12 H2", "Na Al Si", "K Ca Sr", "Fe Mg P"),
+    ("Biotite", "Rock-forming", "K Mg1.5 Fe1.5 Al Si3 O12 H2", "K Mg Fe Al Si", "Rb Cs Ti Mn Ba Cr V Zn", "Ca P"),
+    ("Phlogopite", "Rock-forming", "K Mg3 Al Si3 O12 H2", "K Mg Al Si", "Rb Ba Ti Cr Ni", "Ca P"),
+    ("Chlorite", "Rock-forming", "Mg2.5 Fe2.5 Al2 Si3 O18 H8", "Mg Fe Al Si", "Mn Ti Cr Ni Zn", "K Ca P"),
+    ("Talc", "Rock-forming", "Mg3 Si4 O12 H2", "Mg Si", "Ni Fe Cr", "Al K Ca P"),
+    ("Serpentine", "Rock-forming", "Mg3 Si2 O9 H4", "Mg Si", "Ni Cr Fe Mn", "Al K Ca P"),
+    ("Kaolinite", "Rock-forming", "Al2 Si2 O9 H4", "Al Si", "Ti", "K Na Ca Mg Fe P"),
+    ("Illite", "Rock-forming", "K0.8 Al2.8 Si3.2 O12 H2", "K Al Si", "Rb Mg Fe Ba", "Ca P"),
+    ("Hornblende", "Rock-forming", "Ca2 Mg2.5 Fe2.5 Al2 Si7 O24 H2", "Ca Mg Fe Si Al", "Na Ti Mn K Cr", "P"),
+    ("Actinolite or tremolite", "Rock-forming", "Ca2 Mg4 Fe Si8 O24 H2", "Ca Mg Fe Si", "Mn Cr Al Na", "K P"),
+    ("Glaucophane", "Rock-forming", "Na2 Mg3 Al2 Si8 O24 H2", "Na Mg Al Si", "Fe Ca", "K P"),
+    ("Diopside", "Rock-forming", "Ca Mg Si2 O6", "Ca Mg Si", "Cr Ni Fe Mn", "Al K P"),
+    ("Augite", "Rock-forming", "Ca0.8 Mg0.9 Fe0.3 Al0.1 Si1.9 O6", "Ca Mg Fe Si", "Ti Al Na Mn Cr", "K P"),
+    ("Enstatite", "Rock-forming", "Mg2 Si2 O6", "Mg Si", "Fe Al Ca Cr", "K Na P"),
+    ("Orthopyroxene (hypersthene)", "Rock-forming", "Mg1.2 Fe0.8 Si2 O6", "Mg Fe Si", "Al Ca Mn Cr", "K Na P"),
+    ("Jadeite", "Rock-forming", "Na Al Si2 O6", "Na Al Si", "Ca Fe Mg", "K P"),
+    ("Omphacite", "Rock-forming", "Ca0.5 Na0.5 Mg0.5 Al0.5 Si2 O6", "Ca Na Mg Al Si", "Fe Cr", "K P"),
+    ("Wollastonite", "Rock-forming", "Ca Si O3", "Ca Si", "Mn Fe Sr", "Al K Mg P"),
+    ("Olivine", "Rock-forming", "Mg1.8 Fe0.2 Si O4", "Mg Si Fe", "Ni Mn Cr Co", "Al K Ca Na P"),
+    ("Almandine garnet", "Rock-forming", "Fe3 Al2 Si3 O12", "Fe Al Si", "Mn Mg Ca Y Sc Yb Lu", "K Na P"),
+    ("Pyrope garnet", "Rock-forming", "Mg3 Al2 Si3 O12", "Mg Al Si", "Fe Ca Cr Y Sc", "K Na P"),
+    ("Grossular garnet", "Rock-forming", "Ca3 Al2 Si3 O12", "Ca Al Si", "Fe Mn Mg Y Sc", "K Na P"),
+    ("Spessartine garnet", "Rock-forming", "Mn3 Al2 Si3 O12", "Mn Al Si", "Fe Ca Mg Y", "K Na P"),
+    ("Andradite garnet", "Rock-forming", "Ca3 Fe2 Si3 O12", "Ca Fe Si", "Al Ti Mn Cr", "K Na P"),
+    ("Epidote", "Rock-forming", "Ca2 Al2 Fe Si3 O13 H", "Ca Al Fe Si", "Mn Sr Mg", "K P La Ce"),
+    ("Clinozoisite or zoisite", "Rock-forming", "Ca2 Al3 Si3 O13 H", "Ca Al Si", "Fe Sr Mn", "K P Mg"),
+    ("Prehnite", "Rock-forming", "Ca2 Al2 Si3 O12 H2", "Ca Al Si", "Fe Mn", "K P Mg"),
+    ("Aluminosilicate (kyanite, sillimanite, andalusite)", "Rock-forming", "Al2 Si O5", "Al Si", "Fe Ti Cr", "K Na Ca Mg P"),
+    ("Staurolite", "Rock-forming", "Fe2 Al9 Si4 O23 H", "Al Fe Si", "Zn Mg Mn Ti", "K Ca P"),
+    ("Chloritoid", "Rock-forming", "Fe Al2 Si O7 H2", "Fe Al Si", "Mg Mn", "K Ca P"),
+    ("Cordierite", "Rock-forming", "Mg2 Al4 Si5 O18", "Mg Al Si", "Fe Mn Na", "K Ca P"),
+    ("Tourmaline", "Rock-forming", "Na Fe3 Al6 B3 Si6 O31 H4", "Na Fe Al Si", "Mg Ti Ca Mn Li", "K P"),
+    ("Beryl", "Rock-forming", "Be3 Al2 Si6 O18", "Al Si", "Be Cs Na Fe", "K Ca Mg P"),
+    ("Topaz", "Rock-forming", "Al2 Si O4 F2", "Al Si", "Fe Ti", "K Na Ca Mg P"),
+    # ---- accessory minerals
+    ("Zircon", "Accessory", "Zr Si O4", "Zr Si", "Hf Y U Th P", "Al K Ca Fe Ti"),
+    ("Baddeleyite", "Accessory", "Zr O2", "Zr", "Hf U Y", "Si Al K Ca"),
+    ("Monazite", "Accessory", "Ce0.5 La0.25 Nd0.2 Th0.05 P O4", "Ce La Nd Th P", "Pr Sm Gd Y U Pb", "Zr Al K Ti"),
+    ("Xenotime", "Accessory", "Y P O4", "Y P", "Dy Er Yb Gd Ho Tb Lu U Th", "La Zr Al K"),
+    ("Apatite", "Accessory", "Ca5 P3 O12 F", "Ca P", "Sr Mn Ce La Nd Y", "Al K Ti Zr"),
+    ("Allanite", "Accessory", "Ca Ce Al2 Fe Si3 O13 H", "Ca Ce La Al Fe Si", "Nd Th Mn Y Mg Pr", "P K"),
+    ("Titanite", "Accessory", "Ca Ti Si O5", "Ca Ti Si", "Nb Ta Y Ce Fe Al Th U Sr", "K P"),
+    ("Rutile", "Accessory", "Ti O2", "Ti", "Nb Ta V Cr Fe W Sn Zr", "Al K Ca P Si"),
+    ("Ilmenite", "Accessory", "Fe Ti O3", "Fe Ti", "Mn Nb V Mg", "Al K Ca P Si"),
+    ("Perovskite", "Accessory", "Ca Ti O3", "Ca Ti", "Nb Ce Na Sr Fe", "Si Al K P"),
+    ("Thorite", "Accessory", "Th Si O4", "Th Si", "U Y Pb Ca", "P Al K Zr"),
+    ("Uraninite", "Accessory", "U O2", "U", "Th Pb Y", "Al K P Si"),
+    ("Cassiterite", "Accessory", "Sn O2", "Sn", "Nb Ta Fe W Ti", "Si Al K Ca"),
+    ("Columbite-tantalite", "Accessory", "Fe Nb2 O6", "Fe Nb Ta", "Mn Ti W Sn", "Si Al K Ca"),
+    ("Bastnaesite (REE fluorocarbonate)", "Accessory", "Ce C O3 F", "Ce La Nd", "Pr Sm Y Th Ca Sr", "P Al K Si"),
+    ("Scheelite", "Accessory", "Ca W O4", "Ca W", "Mo Sr", "Si Al K P"),
+    ("Wolframite", "Accessory", "Fe W O4", "Fe W", "Mn Nb Sn", "Si Al K Ca"),
+    ("Spinel", "Accessory", "Mg Al2 O4", "Mg Al", "Fe Zn Cr", "Si K Ca P"),
+    ("Corundum", "Accessory", "Al2 O3", "Al", "Ti Fe Cr Ga", "Si K Ca Mg P"),
+    ("Chromite", "Accessory", "Fe Cr2 O4", "Fe Cr", "Al Mg Ti V Zn", "Si K Ca P"),
+    # ---- oxides, hydroxides, carbonates, sulfates, sulfides
+    ("Magnetite", "Ore and oxide", "Fe3 O4", "Fe", "Ti V Cr Mn Al Mg Zn", "Si K Ca P"),
+    ("Hematite", "Ore and oxide", "Fe2 O3", "Fe", "Ti Mn Al V", "Si K Ca Mg P"),
+    ("Goethite", "Ore and oxide", "Fe O2 H", "Fe", "Mn Al P Si", "K Ca Mg"),
+    ("Pyrite", "Ore and oxide", "Fe S2", "Fe S", "Co Ni As Cu Zn Pb Au", "Si Al K Ca Mg"),
+    ("Pyrrhotite", "Ore and oxide", "Fe0.9 S", "Fe S", "Ni Co Cu", "Si Al K Ca Mg"),
+    ("Chalcopyrite", "Ore and oxide", "Cu Fe S2", "Cu Fe S", "Zn Ag Au Sn", "Si Al K Ca Mg"),
+    ("Sphalerite", "Ore and oxide", "Zn S", "Zn S", "Fe Cd Mn Cu In Ga", "Si Al K Ca Mg"),
+    ("Galena", "Ore and oxide", "Pb S", "Pb S", "Ag Bi Sb Zn", "Si Al K Ca Mg"),
+    ("Molybdenite", "Ore and oxide", "Mo S2", "Mo S", "Re Cu Fe", "Si Al K Ca Mg"),
+    ("Arsenopyrite", "Ore and oxide", "Fe As S", "Fe As S", "Co Ni Au Sb", "Si Al K Ca Mg"),
+    ("Calcite", "Carbonate and sulfate", "Ca C O3", "Ca", "Sr Mn Mg Fe Ba", "Al K Si P Ti"),
+    ("Dolomite", "Carbonate and sulfate", "Ca Mg (C O3)2", "Ca Mg", "Fe Mn Sr", "Al K Si P Ti"),
+    ("Ankerite", "Carbonate and sulfate", "Ca Fe0.5 Mg0.5 (C O3)2", "Ca Fe Mg", "Mn Sr", "Al K Si P Ti"),
+    ("Magnesite", "Carbonate and sulfate", "Mg C O3", "Mg", "Fe Mn Ca", "Al K Si P Ti"),
+    ("Siderite", "Carbonate and sulfate", "Fe C O3", "Fe", "Mn Mg Ca", "Al K Si P Ti"),
+    ("Rhodochrosite", "Carbonate and sulfate", "Mn C O3", "Mn", "Fe Ca Mg Zn", "Al K Si P Ti"),
+    ("Barite", "Carbonate and sulfate", "Ba S O4", "Ba S", "Sr Ca Pb", "Al K P Si"),
+    ("Celestine", "Carbonate and sulfate", "Sr S O4", "Sr S", "Ba Ca", "Al K P Si"),
+    ("Anhydrite", "Carbonate and sulfate", "Ca S O4", "Ca S", "Sr Ba", "Al K P Si"),
+    ("Gypsum", "Carbonate and sulfate", "Ca S O6 H4", "Ca S", "Sr", "Al K P Si"),
+    ("Fluorite", "Carbonate and sulfate", "Ca F2", "Ca", "Y Ce La Sr", "Al K P Si"),
+)
+_BASE_ABSENT = ("P", "Ti", "K", "Ca", "Al", "Fe", "Mg", "Na", "Si")
+
+
+def _lib_masses():
+    m = dict(ATOMIC_MASS) if "ATOMIC_MASS" in globals() else {}
+    m.update({k: v for k, v in _LIB_EXTRA_MASS.items() if k not in m})
+    return m
+
+
+def build_mineral_library():
+    """{name: record}. A record holds group, formula, comp (atoms per formula), wt (element weight percent), oxide_total, key, trace, absent,
+    color, is_el and is_ppm (the internal standard: the major element that is most often measured, in ppm)."""
+    import colorsys
+    mass = _lib_masses()
+    lib = {}
+    for i, (name, group, formula, key, trace, absent) in enumerate(_MINERAL_ROWS):
+        comp = parse_formula(formula)
+        fm = sum(mass[e] * n for e, n in comp.items())
+        wt = {e: 100.0 * mass[e] * n / fm for e, n in comp.items()}
+        ox = 0.0
+        fac = oxide_factors() if "oxide_factors" in globals() else {}
+        for e, w in wt.items():
+            if e in ("O", "H", "C", "F", "Cl", "S", "As", "B"):
+                continue
+            ox += w * fac.get(e, 1.0)
+        key_t, trace_t = tuple(key.split()), tuple(trace.split())
+        absent_t = tuple(a for a in absent.split() if a not in comp) if absent else tuple(a for a in _BASE_ABSENT if a not in comp and a not in trace_t)[:5]
+        meas = [e for e in key_t if e in wt and e not in ("O", "H", "C", "F", "Cl")]
+        is_el = max(meas, key=lambda e: wt[e]) if meas else None
+        h = (i * 0.61803398875) % 1.0
+        r, g, b = colorsys.hsv_to_rgb(h, 0.62 if group != "Accessory" else 0.8, 0.92)
+        lib[name] = dict(group=group, formula=formula, comp=comp, wt=wt, oxide_total=float(min(ox, 100.0)), key=key_t, trace=trace_t,
+                         absent=absent_t, color=(int(r * 255), int(g * 255), int(b * 255)), is_el=is_el,
+                         is_ppm=float(wt[is_el] * 1e4) if is_el else None)
+    return lib
+
+
+MINERAL_LIB = {}
+
+
+def _register_library():
+    """Fill the older tables from the library without touching what they already hold: colours, internal standards, the element fingerprints
+    that name unknown groups, and the high/low recipes that find a mineral."""
+    global MINERAL_LIB
+    MINERAL_LIB = build_mineral_library()
+    for n, r in MINERAL_LIB.items():
+        MINERAL_COLORS.setdefault(n, r["color"])
+        if r["is_el"] and not any(k in n.lower() for k in MINERAL_IS):
+            MINERAL_IS[n.lower()] = (r["is_el"], r["is_ppm"])
+        INCLUSION_LIBRARY.setdefault(n, dict(major=r["key"], minor=r["trace"], absent=r["absent"]))
+        if n not in MINERAL_RECIPES:
+            hi = [e for e in r["key"] if e not in ("O", "H", "C", "F", "Cl")][:3]
+            MINERAL_RECIPES[n] = dict(high=hi, low=list(r["absent"][:3]))
+
+
 def auto_cutoff(arr, valid=None, bins=128, sep=0.6):
     """Default high/low cutoff for one element, in the units of arr.
 
@@ -6734,6 +6905,9 @@ def preset_is(name):
         if k in low:
             return v
     return None
+
+
+_register_library()
 
 
 def drift_function(times, values, mode="interp"):
