@@ -26454,7 +26454,7 @@ class MainWindow(W.QMainWindow):
         split.addWidget(centre)
         self.tabs = W.QTabWidget()
         built = {}
-        for name, fn in (("Import && group", self._data_panel), ("Display", self._display_tab), ("Layers", self._layers_tab),
+        for name, fn in (("Import && group", self._data_panel), ("Display", self._display_tab),
                          ("Minerals", self._minerals_tab), ("Calibrate", self._calibrate_tab), ("Stats", self._stats_tab),
                          ("Export", self._export_tab)):
             if name in ("Minerals", "Stats", "Calibrate"):
@@ -26465,7 +26465,7 @@ class MainWindow(W.QMainWindow):
             sa.setFrameShape(W.QFrame.Shape.NoFrame)
             sa.setWidget(fn())
             built[name] = sa
-        for name in ("Import && group", "Display", "Layers", "Minerals", "Calibrate", "Stats", "Export"):
+        for name in ("Import && group", "Display", "Minerals", "Calibrate", "Stats", "Export"):
             self.tabs.addTab(built[name], name)
         self.tabs.setMinimumWidth(330)
         self.tabs.currentChanged.connect(self.on_tab_changed)
@@ -26889,6 +26889,7 @@ class MainWindow(W.QMainWindow):
         self.invert_chk.setChecked(True)
         f.addRow("", self.invert_chk)
 
+        f.addRow(self._layers_tab())
         g3 = W.QGroupBox("Scale bar and label")
         gf3 = W.QFormLayout(g3)
         self.scale_chk = W.QCheckBox("scale bar")
@@ -27024,16 +27025,18 @@ class MainWindow(W.QMainWindow):
             self.manual_chk.blockSignals(False)
         self.refresh_display()
 
-    # -- Layers tab
+    # -- Layers (a group on the Display tab)
     def _layers_tab(self):
-        w = W.QWidget()
+        w = W.QGroupBox("Layers")
         v = W.QVBoxLayout(w)
         self.layer_table = W.QTableWidget(0, 3)
         self.layer_table.setHorizontalHeaderLabels(["Name", "Expression", "Normalised"])
         self.layer_table.setSelectionBehavior(W.QAbstractItemView.SelectionBehavior.SelectRows)
         self.layer_table.horizontalHeader().setStretchLastSection(True)
         self.layer_table.itemSelectionChanged.connect(self.layer_selected)
-        v.addWidget(self.layer_table, 2)
+        self.layer_table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        v.addWidget(self.layer_table)
+        self._fit_layer_table()
         f = W.QFormLayout()
         self.l_name, self.l_expr = W.QLineEdit(), W.QLineEdit()
         self.l_expr.setPlaceholderText("e.g. Pb206/U238   or   log10(Zr90)   or   U238_ppm/Th232_ppm   (start typing for suggestions)")
@@ -27048,7 +27051,7 @@ class MainWindow(W.QMainWindow):
         v.addLayout(f)
         v.addWidget(W.QLabel("Variables (double-click to insert):"))
         self.var_list = W.QListWidget()
-        self.var_list.setMaximumHeight(90)
+        self.var_list.setMaximumHeight(54)
         self.var_list.setFlow(W.QListView.Flow.LeftToRight)
         self.var_list.setWrapping(True)
         self.var_list.setResizeMode(W.QListView.ResizeMode.Adjust)
@@ -29741,6 +29744,14 @@ class MainWindow(W.QMainWindow):
         self.refresh_phases()
 
     # ------------------------------------------------------------------ layers tab
+    def _fit_layer_table(self):
+        """Just tall enough for the layers there are (at least two rows, at most six), so there is no empty space under a short list."""
+        t = self.layer_table
+        rows = min(max(t.rowCount(), 2), 6)
+        h = t.horizontalHeader().height() + rows * max(t.verticalHeader().defaultSectionSize(), 22) + 6
+        t.setMinimumHeight(h)
+        t.setMaximumHeight(h)
+
     def user_layers(self):
         """The layers the user made (Layers tab, normalised ratios). Null-filled copies made by Replace null are not listed."""
         return [l for l in self.s.layers if not l.fill_src]
@@ -29756,6 +29767,7 @@ class MainWindow(W.QMainWindow):
                 it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                 t.setItem(r, c, it)
         t.blockSignals(False)
+        self._fit_layer_table()
         if select is not None:
             for r, l in enumerate(mine):
                 if l.name == select:
