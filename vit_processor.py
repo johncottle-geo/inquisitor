@@ -1054,7 +1054,7 @@ def is_background_line(info):
 
 
 # fits tried for each isotope by the automatic choice, simplest first (the first one within 3 percent of the best score wins)
-AUTO_SPECS = ["mean", "linear", "poly:3", "lowess:0.4", "lowess:0.7", "lowess:0.9", "smooth:0.7"]
+AUTO_SPECS = ["mean", "linear", "poly:3", "lowess:0.4", "lowess:0.7", "lowess:0.9", "lowess:0.97", "smooth:0.7"]
 OVERRIDE_SPECS = ["mean", "linear", "poly:2", "poly:3", "poly:4", "interp", "pchip", "cubic", "smooth:0.5", "smooth:1", "smooth:auto",
                   "lowess:0.3", "lowess:0.5", "lowess:0.7", "lowess:0.9"]
 
