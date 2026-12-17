@@ -27870,10 +27870,26 @@ class MainWindow(W.QMainWindow):
         except Exception:
             _log_error("Identify section", _tb_text())
             ident = None
+        st = QtCore.QSettings("LASS", "VitProcessor")
+        wf = W.QWidget()
+        wr = W.QHBoxLayout(wf)
+        wr.setContentsMargins(0, 0, 0, 0)
+        wr.addWidget(W.QLabel("Work"))
+        self.wf_auto = W.QRadioButton("Semi-automated (identify from the library)")
+        self.wf_manual = W.QRadioButton("Manual (find pixels yourself)")
+        self.wf_auto.setToolTip("Tick the minerals you expect and let the program propose them. You review every name before it is saved")
+        self.wf_manual.setToolTip("The original tools: click a grain, recipe, threshold, rules, biplot, draw, group what is left, find inclusions")
+        (self.wf_manual if str(st.value("min_workflow", "auto")) == "manual" or ident is None else self.wf_auto).setChecked(True)
+        wr.addWidget(self.wf_auto)
+        wr.addWidget(self.wf_manual)
+        wr.addStretch(1)
+        iv.addWidget(wf)
+        self.ident_group = ident
         if ident is not None:
             iv.addWidget(ident)
         self.sep_group = self._separate_group()
-        iv.addWidget(self._minerals_list_group())
+        self.min_list_group = self._minerals_list_group()
+        iv.addWidget(self.min_list_group)
         iv.addWidget(self.sep_group)
         if ident is not None:
             self.manual_fold = Fold("Manual tools: find pixels yourself (click a grain, recipe, threshold, rules, biplot, draw, find inclusions)")
@@ -27882,8 +27898,12 @@ class MainWindow(W.QMainWindow):
             iv.addWidget(self.manual_fold)
         else:                                  # the guided section failed to build: keep the manual tools open as before
             self.manual_fold = Fold("Manual tools", True)
-            iv.addWidget(self._find_group(dispw))
-            iv.addWidget(self._result_bar())
+            self.manual_fold.add(self._find_group(dispw))
+            self.manual_fold.add(self._result_bar())
+            iv.addWidget(self.manual_fold)
+        self._min_iv = iv
+        self.wf_auto.toggled.connect(self._workflow_changed)
+        self._workflow_changed()
         iv.addStretch(1)
         sa = self.min_scroll = W.QScrollArea()
         sa.setWidgetResizable(True)
@@ -27896,6 +27916,21 @@ class MainWindow(W.QMainWindow):
     # ------------------------------------------------------------ identify the minerals (the guided path)
     IDENT_TIP = ("Tick the minerals you expect. The program looks for the small ones (zircon, monazite, apatite, oxides) by their element rules "
                  "and groups everything else by composition, then names each group from your ticked list. You check the names before anything is saved")
+
+    def _workflow_changed(self, *_):
+        auto = self.wf_auto.isChecked() and self.ident_group is not None
+        QtCore.QSettings("LASS", "VitProcessor").setValue("min_workflow", "auto" if auto else "manual")
+        if self.ident_group is not None:
+            self.ident_group.setVisible(auto)
+        self.min_list_group.setTitle("2. Minerals" if auto else "Minerals")
+        self.manual_fold.set_open(not auto)
+        self.manual_fold.head.setChecked(not auto)
+        iv = self._min_iv                       # manual: the tools come first, as they always did. Semi-automated: they sit below, folded
+        iv.removeWidget(self.manual_fold)
+        if auto:
+            iv.insertWidget(iv.indexOf(self.sep_group) + 1, self.manual_fold)
+        else:
+            iv.insertWidget(iv.indexOf(self.min_list_group), self.manual_fold)
 
     def _identify_group(self):
         g = W.QGroupBox("1. What is in the map?")
