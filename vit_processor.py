@@ -531,6 +531,7 @@ class RawVitesseSource:
         self.user_labels = dict(labels) if labels else {}
         self.tree = _RawTree(path)
         self.interf = None
+        self.baseline = None
         self.subtract_blank = bool(subtract_blank)
         self.notes = []
         self._lines = {}                 # member -> dict(image, run, line, a, b, ...)
@@ -985,6 +986,362 @@ def common_labels(infos):
     return []
 
 
+# --------------------------------------------------------------------------- baseline from the Background lines
+# A .vit written without the instrument's own background subtraction holds "Background" lines between the sample lines: stretches of gas blank
+# with the laser off. Each is reduced to one mean per channel, a smooth curve is put through those means against time, and the curve is taken
+# off every sample cycle. Counts are not clipped at zero, so a channel at the detection limit keeps a mean near zero instead of a positive bias.
+BASELINE_METHODS = [
+    ("mean", "Constant (mean of all background)"),
+    ("linear", "Straight line in time"),
+    ("poly", "Polynomial (set the degree)"),
+    ("interp", "Piecewise linear through the background means"),
+    ("pchip", "PCHIP spline (no overshoot)"),
+    ("cubic", "Natural cubic spline through the means"),
+    ("smooth", "Smoothing spline (set the flexibility, or auto)"),
+    ("lowess", "Local linear fit, LOWESS (set the flexibility)"),
+]
+BASELINE_LABEL = dict(BASELINE_METHODS)
+
+
+@dataclass
+class BaselineSettings:
+    enabled: bool = False
+    method: str = "lowess"
+    smooth: float = 0.8          # 0 = stiff, 1 = follows every background (smooth and lowess only)
+    auto: bool = False           # smoothing spline: let generalised cross-validation pick the stiffness
+    degree: int = 3              # polynomial degree
+    skip_s: float = 1.25         # seconds dropped at the start of every background stretch (washout of the line before it)
+    reject: bool = True          # drop cycles whose total signal is far above the stretch's median (a spike, a late tail)
+    grid_s: float = 0.5          # spacing of the precomputed curve, seconds (widened for very long runs)
+
+    def to_dict(self):
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d):
+        s = cls()
+        for k, v in (d or {}).items():
+            if k in s.__dict__:
+                setattr(s, k, type(s.__dict__[k])(v) if not isinstance(s.__dict__[k], bool) else bool(v))
+        return s
+
+    def signature(self):
+        if not self.enabled:
+            return ""
+        return json.dumps(self.to_dict(), sort_keys=True)
+
+    def seg_key(self):
+        return (round(float(self.skip_s), 3), bool(self.reject))
+
+    def fit_key(self):
+        return (self.method, int(self.degree), round(float(self.smooth), 4), bool(self.auto), round(float(self.grid_s), 3))
+
+
+def is_background_line(info):
+    """A line the instrument wrote for the gas blank: image or line name 'Background'."""
+    return (str(info.image_name).strip().lower() == "background" or str(info.line_name).strip().lower().startswith("background"))
+
+
+@dataclass
+class BaselineSegments:
+    """One row per Background stretch: mean time (s), cycles kept, mean cps per channel (labels order)."""
+    labels: list
+    t: np.ndarray
+    n: np.ndarray
+    cps: np.ndarray                  # nseg x nch float64
+    n_lines: int = 0
+    n_dropped: int = 0               # cycles rejected as outliers or washout
+    dt: float = 0.01                 # cycle time, seconds (counting noise of a mean in cps is mean / (dt * cycles))
+
+    @property
+    def ok(self):
+        return len(self.t) > 0
+
+
+def _segment_of_line(source, info, labels, skip_s, reject):
+    ti, xi, yi, chan, labs = column_roles(info.columns)
+    use = sorted({ti, *chan})
+    arr = source.read_array(info, use)
+    k = {c: i for i, c in enumerate(use)}
+    unit = time_unit_s(info.columns[ti])
+    t = np.asarray(arr[:, k[ti]], float) * unit
+    ok = np.isfinite(t)
+    if not ok.any():
+        return None
+    t0 = info.time_s
+    if not np.isfinite(t0):
+        return None                    # no group timestamp: the stretch cannot be placed in time
+    keep = ok & (t - t[ok].min() >= skip_s)
+    dropped = int(ok.sum() - keep.sum())
+    cols = np.column_stack([arr[:, k[c]] for c in chan]).astype(np.float64)
+    if reject and keep.sum() >= 8:
+        tic = np.nansum(cols, axis=1)
+        med = np.median(tic[keep])
+        mad = 1.4826 * np.median(np.abs(tic[keep] - med))
+        lim = med + max(4.0 * mad, 0.25 * abs(med))
+        k2 = keep & (tic <= lim)
+        dropped += int(keep.sum() - k2.sum())
+        keep = k2
+    if keep.sum() < 1:
+        return None
+    tm = float(t0 + t[keep].mean())
+    ck = np.where(np.isfinite(cols[keep]), cols[keep], 0.0)
+    mean = ck.sum(axis=0) / len(ck)                       # ratio of sums, not the median (zero-inflated counts)
+    if len(ck) >= 12:                                     # tail guard: a channel still falling in the first half (washout of the line before) uses the second half only
+        h = len(ck) // 2
+        m1, m2 = ck[:h].mean(axis=0), ck[h:].mean(axis=0)
+        z = (m1 - m2) / np.sqrt((m1 + m2 + 1.0) / h)
+        mean = np.where(z > 3.0, m2, mean)
+    idx = {l: i for i, l in enumerate(labs)}
+    row = np.array([mean[idx[l]] if l in idx else np.nan for l in labels], float)
+    dt = float(np.median(np.diff(np.sort(t[ok])))) if ok.sum() > 1 else float("nan")
+    return tm, int(keep.sum()), row, dropped, dt
+
+
+def baseline_segments(source, infos, labels, skip_s=0.75, reject=True):
+    """Reduce every Background line of the source. Threaded like the map build."""
+    bg = [i for i in infos if is_background_line(i)]
+    out = list(_pmap(lambda inf: _segment_of_line(source, inf, labels, skip_s, reject), bg))
+    rows = [r for r in out if r is not None]
+    if not rows:
+        return BaselineSegments(list(labels), np.zeros(0), np.zeros(0, int), np.zeros((0, len(labels))), len(bg), 0)
+    order = np.argsort([r[0] for r in rows])
+    t = np.array([rows[i][0] for i in order])
+    n = np.array([rows[i][1] for i in order])
+    cps = np.vstack([rows[i][2] for i in order])
+    dts = [r[4] for r in rows if np.isfinite(r[4]) and r[4] > 0]
+    return BaselineSegments(list(labels), t, n, cps, len(bg), int(sum(r[3] for r in rows)), float(np.median(dts)) if dts else 0.01)
+
+
+def _norm_x(t, lo, hi):
+    return (np.asarray(t, float) - lo) / max(hi - lo, 1e-9)
+
+
+def _seg_weights(n, cps):
+    """Inverse variance of a segment mean: Poisson, so var ~ mean / n. Normalised to a mean of 1 per channel."""
+    w = n[:, None] / (np.nan_to_num(cps, nan=0.0).clip(0) + 1.0)
+    return w / w.mean(axis=0, keepdims=True)
+
+
+def _lowess_grid(x, Y, n, xg, span, chunk=500):
+    """Local linear fit with a tricube kernel on the nearest span*S stretches, weighted by the cycles in each, at xg, for every column of Y at once."""
+    S = len(x)
+    m = int(min(S, max(5, np.ceil(span * S))))
+    out = np.empty((len(xg), Y.shape[1]))
+    Yz = np.nan_to_num(Y, nan=0.0)
+    n = np.asarray(n, float)
+    for a in range(0, len(xg), chunk):
+        g = xg[a:a + chunk]
+        d = x[None, :] - g[:, None]
+        ad = np.abs(d)
+        h = np.maximum(np.partition(ad, m - 1, axis=1)[:, m - 1] * 1.0000001, 1e-9)
+        K = (1 - np.clip(ad / h[:, None], 0, 1) ** 3) ** 3 * n[None, :]
+        S0 = K.sum(1)
+        S1 = (K * d).sum(1)
+        S2 = (K * d * d).sum(1)
+        T0 = K @ Yz
+        T1 = (K * d) @ Yz
+        den = S0 * S2 - S1 * S1
+        good = np.abs(den) > 1e-9 * np.maximum(S0 * S2, 1e-30)
+        a_ = (T0 * S2[:, None] - T1 * S1[:, None]) / np.where(good, den, 1.0)[:, None]
+        out[a:a + chunk] = np.where(good[:, None], a_, T0 / np.maximum(S0, 1e-30)[:, None])
+    return out
+
+
+def fit_baseline_curve(method, t, n, cps, tg, degree=3, smooth=0.5, auto=False):
+    """Baseline (len(tg) x nch, float64) from segment means. Holds the first and last value outside the data. Never clipped here."""
+    t = np.asarray(t, float)
+    S, C = cps.shape
+    Y = np.array(cps, float)
+    bad = ~np.isfinite(Y)
+    if bad.any():
+        colmean = np.nanmean(np.where(bad, np.nan, Y), axis=0)
+        Y = np.where(bad, np.nan_to_num(colmean, nan=0.0)[None, :], Y)
+    w = _seg_weights(np.asarray(n, float), Y)
+    lo, hi = float(t[0]), float(t[-1])
+    x = _norm_x(t, lo, hi) if hi > lo else np.zeros(S)
+    xg = np.clip(_norm_x(tg, lo, hi), 0.0, 1.0) if hi > lo else np.zeros(len(tg))
+    if method == "poly" and S <= degree:
+        method = "mean" if S < 2 else "linear"
+    if method == "linear" and S < 2:
+        method = "mean"
+    if method in ("interp", "pchip", "cubic", "smooth", "lowess") and S < 4:
+        method = "mean" if S < 2 else "linear"
+    if method == "mean" or hi <= lo:
+        mu = (w * Y).sum(0) / w.sum(0)
+        return np.tile(mu, (len(tg), 1))
+    if method in ("linear", "poly"):
+        deg = 1 if method == "linear" else int(max(1, min(degree, S - 1)))
+        out = np.empty((len(tg), C))
+        for c in range(C):
+            co = np.polyfit(x, Y[:, c], deg, w=np.sqrt(w[:, c]))
+            out[:, c] = np.polyval(co, xg)
+        return out
+    from scipy import interpolate
+    if method == "interp":
+        return interpolate.interp1d(x, Y, axis=0, kind="linear", bounds_error=False, fill_value=(Y[0], Y[-1]))(xg)
+    xu, iu = np.unique(x, return_index=True)
+    Yu, wu = Y[iu], w[iu]
+    if method == "pchip":
+        return interpolate.PchipInterpolator(xu, Yu, axis=0, extrapolate=False)(xg)
+    if method == "cubic":
+        return interpolate.CubicSpline(xu, Yu, axis=0, bc_type="natural")(xg)
+    if method == "smooth":
+        f = float(np.clip(smooth, 0.0, 1.0))
+        lam = None if auto else 10.0 ** (2.0 - 9.0 * f)
+        out = np.empty((len(tg), C))
+        for c in range(C):
+            try:
+                sp = interpolate.make_smoothing_spline(xu, Yu[:, c], w=wu[:, c], lam=lam)
+                out[:, c] = sp(xg)
+            except Exception:
+                out[:, c] = np.polyval(np.polyfit(xu, Yu[:, c], 1), xg)
+        return out
+    if method == "lowess":
+        span = 50.0 ** (-float(np.clip(smooth, 0.0, 1.0)))
+        return _lowess_grid(xu, Yu, np.asarray(n, float)[iu], xg, span)
+    raise ValueError(f"unknown baseline method {method!r}")
+
+
+def compare_baseline_methods(seg, specs, channels, folds=8):
+    """Blocked K-fold cross-validation over the background stretches: for each spec (dict with method, degree, smooth, auto) the curve is fitted
+    without a fold's stretches and asked to predict their means. Returns a list of dict(spec, chi2, rel_pct, score) with chi2 the median over
+    the channels of mean((obs - pred)^2 / (pred/n)) (1 would be pure counting noise) and rel_pct the median relative error of the prediction."""
+    S = len(seg.t)
+    if S < 6:
+        return []
+    ci = [seg.labels.index(c) for c in channels if c in seg.labels]
+    Y = seg.cps[:, ci]
+    folds = int(min(folds, S // 3)) or 2
+    res = []
+    for sp in specs:
+        pred = np.full_like(Y, np.nan)
+        for f in range(folds):
+            te = (np.arange(S) % folds) == f
+            tr = ~te
+            if tr.sum() < 2:
+                continue
+            curve = fit_baseline_curve(sp["method"], seg.t[tr], seg.n[tr], Y[tr], seg.t[te], sp.get("degree", 3), sp.get("smooth", 0.5), sp.get("auto", False))
+            pred[te] = curve
+        p = np.clip(pred, 0, None)
+        var = (p + 0.5) / (seg.dt * seg.n[:, None])
+        chi = np.nanmean((Y - pred) ** 2 / var, axis=0)
+        rel = np.nanmedian(np.abs(Y - pred) / np.maximum(np.abs(Y), 1.0), axis=0)
+        res.append(dict(spec=dict(sp), chi2=float(np.nanmedian(chi)), rel_pct=float(100 * np.nanmedian(rel)), per_channel=chi))
+    return res
+
+
+def pick_cv_channels(seg, k=16):
+    """A spread of channels from the quietest to the busiest background, so the comparison is not dominated by the Ar and Si channels."""
+    m = np.nanmean(seg.cps, axis=0)
+    order = np.argsort(m)
+    order = [i for i in order if m[i] > 0.5] or list(order)
+    pick = np.unique(np.linspace(0, len(order) - 1, min(k, len(order))).round().astype(int))
+    return [seg.labels[order[i]] for i in pick]
+
+
+class BaselineModel:
+    """The baseline of one source: settings, the reduced Background stretches, and the fitted curve. Attached as source.baseline."""
+
+    def __init__(self):
+        import threading
+        self.settings = BaselineSettings()
+        self.source = None
+        self.infos = None
+        self.labels = []
+        self._seg = {}                  # seg_key -> BaselineSegments
+        self._curve = None              # (fit_key + seg_key, tgrid, curve float32)
+        self._lock = threading.RLock()
+        self.note = ""
+        self.no_bg = False              # set once the file is known to have no Background lines
+
+    # ---- wiring
+    def bind(self, source, infos, labels):
+        with self._lock:
+            self.source, self.infos, self.labels = source, infos, list(labels)
+            self._seg.clear()
+            self._curve = None
+            self.note = ""
+            self.no_bg = False
+
+    def reset(self):
+        self.bind(None, None, [])
+
+    def active(self):
+        return bool(self.settings.enabled and self.source is not None)
+
+    def segments(self):
+        with self._lock:
+            key = self.settings.seg_key()
+            if key not in self._seg:
+                self._seg[key] = baseline_segments(self.source, self.infos or [], self.labels, *key)
+            return self._seg[key]
+
+    def curve(self):
+        """(tgrid, curve float32, labels index) or None when there are no Background lines."""
+        with self._lock:
+            seg = self.segments()
+            if not seg.ok:
+                self.note = "No Background lines in this file: the baseline step does nothing."
+                self.no_bg = True
+                return None
+            key = (self.settings.fit_key(), self.settings.seg_key())
+            if self._curve is not None and self._curve[0] == key:
+                return self._curve[1], self._curve[2]
+            lo, hi = float(seg.t[0]), float(seg.t[-1])
+            step = max(float(self.settings.grid_s), (hi - lo) / 40000.0, 1e-3)
+            tg = np.arange(lo, hi + step, step)
+            st = self.settings
+            cur = fit_baseline_curve(st.method, seg.t, seg.n, seg.cps, tg, st.degree, st.smooth, st.auto)
+            cur = np.clip(cur, 0.0, None).astype(np.float32)
+            self._curve = (key, tg, cur)
+            self.note = f"{len(seg.t)} background stretches ({int(seg.n.sum()):,} cycles kept) from {seg.n_lines} lines, {BASELINE_LABEL.get(st.method, st.method)}."
+            return tg, cur
+
+    def at(self, times):
+        """Baseline at absolute times (s), len(times) x nch float32, or None."""
+        c = self.curve()
+        if c is None:
+            return None
+        tg, cur = c
+        times = np.asarray(times, float)
+        i = np.clip(np.searchsorted(tg, times) - 1, 0, max(len(tg) - 2, 0))
+        if len(tg) < 2:
+            return np.tile(cur[0], (len(times), 1))
+        f = np.clip((times - tg[i]) / (tg[i + 1] - tg[i]), 0.0, 1.0)[:, None].astype(np.float32)
+        return cur[i] * (1 - f) + cur[i + 1] * f
+
+    def subtract(self, info, arr, cols):
+        """Take the baseline off arr in place. cols maps channel label -> column index of arr; the cycle time is column cols['__t__']."""
+        if not self.active() or is_background_line(info):
+            return False
+        t0 = info.time_s
+        if not np.isfinite(t0) or len(arr) == 0:
+            return False
+        try:
+            tcol = cols["__t__"]
+            unit = cols["__unit__"]
+            b = self.at(t0 + np.asarray(arr[:, tcol], float) * unit)
+        except Exception:
+            return False
+        if b is None:
+            return False
+        idx = {l: i for i, l in enumerate(self.labels)}
+        for lab, j in cols.items():
+            if lab.startswith("__") or lab not in idx:
+                continue
+            arr[:, j] = arr[:, j] - b[:, idx[lab]]
+        return True
+
+
+def _baseline_cols(info, k, ti, chan, all_labels, only=None):
+    """label -> column index in the array read by read_line / read_raw_masses (k maps file column -> array column)."""
+    cols = {lab: k[j] for j, lab in zip(chan, all_labels) if (only is None or lab in only) and j in k}
+    cols["__t__"] = k[ti]
+    cols["__unit__"] = time_unit_s(info.columns[ti])
+    return cols
+
+
 def read_line(source, info, labels=None, share=None):
     """Return dict(t, x, y, cps) for the requested channel labels (None = coordinates only).
     share: labels (a subset of labels) for which the counts as they were before the interference corrections are also returned, as dict key 'raw'
@@ -1005,6 +1362,11 @@ def read_line(source, info, labels=None, share=None):
     k = {c: i for i, c in enumerate(use)}
     good = np.isfinite(arr[:, k[xi]]) & np.isfinite(arr[:, k[yi]])
     arr = arr[good]
+    bl = getattr(source, "baseline", None)
+    if want and bl is not None and bl.active():              # the gas-blank baseline comes off first, before any interference correction
+        if arr.dtype != np.float64:
+            arr = arr.astype(np.float32 if arr.dtype == np.float32 else np.float64)
+        bl.subtract(info, arr, _baseline_cols(info, k, ti, chan, all_labels, None if fix else need))
 
     def values(a, labs, dtype):
         out = np.full((len(a), len(labs)), np.nan, dtype)
@@ -1434,6 +1796,18 @@ class Session:
         self.built_sig = None       # model_signature of the corrections the map was built with (None: not known, for example after loading a project)
         self._chan = {}
         self.interf = InterfModel()
+        self.baseline = BaselineModel()      # gas-blank baseline from the Background lines (off until switched on)
+
+    def set_baseline(self, **kw):
+        """Change the baseline settings. The curve is refitted when it is next needed, and the map is marked out of date if the numbers changed."""
+        st = self.baseline.settings
+        for k, v in kw.items():
+            if k in st.__dict__:
+                setattr(st, k, v)
+        if st.method not in BASELINE_LABEL:
+            st.method = "lowess"
+        self.interf.baseline_sig = (st.signature() + ("|nobg" if self.baseline.no_bg else "")) if st.enabled else ""
+        self.baseline._curve = None
 
     # ---- loading
     def open_vit(self, path):
@@ -1444,7 +1818,10 @@ class Session:
                                  mass_range=getattr(self, "raw_mass_range", None), labels=getattr(self, "raw_labels", None))
         self.interf.load(None)                  # corrections learned from another file do not carry over
         self.source.interf = self.interf
+        self.source.baseline = self.baseline
         self.infos = scan_source(self.source)
+        self.baseline.bind(self.source, self.infos, common_labels(self.infos))
+        self.set_baseline()                     # the signature again, since interf.load() cleared it
         if not self.infos:
             raise ValueError("No readable line CSV files found in that .vit file")
         self.map = None
@@ -1462,7 +1839,9 @@ class Session:
         (use = False, with a note). The user can turn any of them back on."""
         for i in self.infos:
             i.use, i.note = True, ""
-        samples = [i for i in self.infos if i.role == "sample"]
+            if i.role == "sample" and is_background_line(i):         # gas-blank lines are not map lines (and must not win the 'largest image' count)
+                i.use, i.note = False, "background"
+        samples = [i for i in self.infos if i.role == "sample" and i.use]
         if not samples:
             return
         groups = {}
@@ -2402,6 +2781,7 @@ class Session:
             quant=dict(asdict(self.quant)), upb=dict(asdict(self.upb)),
             grains=[i for i, n in enumerate(self.phases) if self.has_grain_edits(n)],
             interf=self.interf.to_dict(),
+            baseline=self.baseline.settings.to_dict(),
         )
 
     def save_session(self, path):
@@ -2416,6 +2796,7 @@ class Session:
         """Put settings from _settings_meta back. mask_of(i) gives the mask of the i-th mineral, grain_of(i) its grain labels or None."""
         self.rm_table = meta["rm_table"]
         self.interf.load(meta.get("interf"))
+        self.set_baseline(**BaselineSettings.from_dict(meta.get("baseline")).to_dict())
         ops = meta.get("fill_ops", [])
         self.restore_fill(None)
         self.rm_ratios = meta.get("rm_ratios", self.rm_ratios)
@@ -2888,6 +3269,7 @@ def load_project(sess, path, progress=None):
         infos.append(LineInfo(d["member"], d["meta"], d["columns"] if d["columns"] is not None else cols, d["header_rows"],
                               d["role"], d["rm"], d["use"], d.get("note", "")))
     sess.infos = infos
+    sess.baseline.reset()
     by = {i.member: i for i in infos}
     ny, nx = meta["shape"]
     labels = meta["labels"]
@@ -2992,6 +3374,8 @@ def relink_source(sess, path):
         sess.source.close()
     sess.source = src
     src.interf = sess.interf
+    src.baseline = sess.baseline
+    sess.baseline.bind(src, sess.infos, common_labels(sess.infos))
     sess.source_name = os.path.basename(str(path))
     sess.source_path = str(path)
     sess._src_temp = False
@@ -6925,6 +7309,12 @@ def upb_bg_labels(sess):
     return [l for _, l in sorted(out)]
 
 
+def baseline_took_background(sess):
+    """True when the Background-line baseline is switched on and the file has Background lines, so the gas blank is already off the counts."""
+    bl = getattr(sess, "baseline", None)
+    return bool(bl is not None and bl.settings.enabled and not bl.no_bg)
+
+
 def upb_bg_active(sess):
     """(on, labels, mode). The background step runs when it is set to auto, a few empty-mass channels are in the map and no pedestal or gas-blank
     correction is ticked (those already took the background off). mode is 'median' with three or more channels, else 'mean' (the Hg channels)."""
@@ -6934,6 +7324,8 @@ def upb_bg_active(sess):
         return False, labs, ""
     m = getattr(sess, "interf", None)
     if m is not None and any(r.enabled and r.kind in ("pedestal", "pedestal_line", "gasblank") for r in m.rules):
+        return False, labs, ""
+    if baseline_took_background(sess):
         return False, labs, ""
     return True, labs, ("median" if len(labs) >= 3 else "mean")
 
@@ -7302,7 +7694,7 @@ def background_note(sess, min_cps=150.0):
     m = getattr(sess, "interf", None)
     if m is not None and any(r.enabled and r.kind in ("pedestal", "pedestal_line", "gasblank") for r in m.rules):
         return None
-    if upb_bg_active(sess)[0]:
+    if upb_bg_active(sess)[0] or baseline_took_background(sess):
         return None
     ch = getattr(sess, "_chan", {}) or {}
     labs = [l for l in ("202Hg", "200Hg") if l in ch]
@@ -8277,6 +8669,7 @@ class InterfModel:
         self.guard = GUARD_DEFAULT        # a blank correction may not take more than this share off the mean of a channel in one line (0 = no limit)
         self.only_target = True           # learn only from the lines that hold the minerals being quantified (all lines when there are none)
         self.blank = None                 # raw files: whether the gas blank was subtracted from the counts the corrections were learned on
+        self.baseline_sig = ""            # the Background-line baseline the counts were taken with (part of model_signature, so a change marks the map stale)
         self.note = ""
 
     def active(self):
@@ -8421,6 +8814,11 @@ def read_raw_masses(source, info):
     k = {c: i for i, c in enumerate(use)}
     good = np.isfinite(arr[:, k[xi]]) & np.isfinite(arr[:, k[yi]])
     arr = arr[good]
+    bl = getattr(source, "baseline", None)
+    if bl is not None and bl.active():                      # learn the corrections on the same counts they will be applied to
+        if arr.dtype.kind != "f":
+            arr = arr.astype(np.float64)
+        bl.subtract(info, arr, _baseline_cols(info, k, ti, chan, labs, {l for l, j in zip(labs, chan) if j in first.values()}))
     return order, np.column_stack([arr[:, k[first[m]]] for m in order])
 
 
@@ -10588,7 +10986,8 @@ def model_signature(model):
     """What a corrected copy of the data depends on: every ticked correction with its numbers, and the limit."""
     keep = [(r.id, r.params, r.edges) for r in sorted(model.rules, key=lambda r: r.id) if r.enabled]
     import hashlib
-    return hashlib.md5(json.dumps([keep, float(getattr(model, "guard", 0.0)), sorted(model.used or [])], sort_keys=True, default=str).encode()).hexdigest()[:12]
+    return hashlib.md5(json.dumps([keep, float(getattr(model, "guard", 0.0)), sorted(model.used or []), getattr(model, "baseline_sig", "")],
+                                  sort_keys=True, default=str).encode()).hexdigest()[:12]
 
 
 def refresh_regfloor_flag(model):
@@ -20360,6 +20759,141 @@ def qa_age_tables(lines, summ):
     return block(summ, False), block(lines, True)
 
 
+class BaselineDialog(W.QDialog):
+    """Compare baseline fits on the Background stretches: the curves over the means of one channel, and a cross-validation table."""
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.setWindowTitle("Baseline fits")
+        self.resize(1100, 720)
+        bl = win.s.baseline
+        self.seg = bl.segments()
+        v = W.QVBoxLayout(self)
+        r = W.QHBoxLayout()
+        r.addWidget(W.QLabel("Channel"))
+        self.chan = W.QComboBox()
+        self.chan.addItems(self.seg.labels)
+        pick = vc.pick_cv_channels(self.seg, 1)
+        for want in ("44Ca", "28Si", "238U"):
+            if want in self.seg.labels:
+                self.chan.setCurrentText(want)
+                break
+        self.chan.currentTextChanged.connect(lambda _t: self.plot())
+        r.addWidget(self.chan)
+        r.addWidget(W.QLabel("Flexibility"))
+        self.flex = W.QDoubleSpinBox()
+        self.flex.setRange(0.0, 1.0)
+        self.flex.setSingleStep(0.1)
+        self.flex.setValue(win.s.baseline.settings.smooth)
+        self.flex.setToolTip("0 is stiff, 1 follows every background stretch. Used by the smoothing spline and the local linear fit")
+        r.addWidget(self.flex)
+        r.addWidget(W.QLabel("Polynomial degree"))
+        self.deg = W.QSpinBox()
+        self.deg.setRange(2, 8)
+        self.deg.setValue(win.s.baseline.settings.degree)
+        r.addWidget(self.deg)
+        b = W.QPushButton("Update plot")
+        b.clicked.connect(self.plot)
+        r.addWidget(b)
+        bc = W.QPushButton("Cross-validate")
+        bc.setToolTip("Leave out every eighth background stretch in turn, fit the rest, and see how well each method predicts the stretches left out")
+        bc.clicked.connect(self.cv)
+        r.addWidget(bc)
+        r.addStretch(1)
+        v.addLayout(r)
+        sp = W.QSplitter(Qt.Orientation.Horizontal)
+        self.methods = W.QListWidget()
+        for m, lab in vc.BASELINE_METHODS:
+            it = W.QListWidgetItem(lab)
+            it.setData(Qt.ItemDataRole.UserRole, m)
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            it.setCheckState(CHECKED if m in ("mean", "linear", "smooth", "lowess") else UNCHECKED)
+            self.methods.addItem(it)
+        self.methods.itemChanged.connect(lambda _i: self.plot())
+        sp.addWidget(self.methods)
+        self.plt = pg.PlotWidget()
+        self.plt.showGrid(x=True, y=True, alpha=0.2)
+        self.plt.addLegend()
+        sp.addWidget(self.plt)
+        sp.setSizes([260, 840])
+        v.addWidget(sp, 3)
+        self.table = W.QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["Method", "chi2 per stretch", "Median error %", "Use"])
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setToolTip("chi2 is the squared miss of the prediction in units of counting noise, so 1 would be as good as the counting statistics allow. "
+                              "Gas-blank drift beyond counting noise raises it for every method, so read it as a ranking")
+        v.addWidget(self.table, 2)
+        self.info = W.QLabel("")
+        v.addWidget(self.info)
+        self.plot()
+
+    def _specs(self):
+        out = []
+        for i in range(self.methods.count()):
+            it = self.methods.item(i)
+            if it.checkState() == CHECKED:
+                out.append(dict(method=it.data(Qt.ItemDataRole.UserRole), degree=self.deg.value(), smooth=self.flex.value(),
+                                auto=bool(self.win.s.baseline.settings.auto)))
+        return out
+
+    def plot(self):
+        seg = self.seg
+        self.plt.clear()
+        if self.plt.plotItem.legend is not None:
+            self.plt.plotItem.legend.clear()
+        if not seg.ok or self.chan.currentText() not in seg.labels:
+            return
+        c = seg.labels.index(self.chan.currentText())
+        t0 = float(seg.t[0])
+        x = (seg.t - t0) / 60.0
+        self.plt.plot(x, seg.cps[:, c], pen=None, symbol="o", symbolSize=4, symbolBrush=(150, 150, 150, 160), name="background means")
+        tg = np.linspace(seg.t[0], seg.t[-1], 1200)
+        cols = [(255, 120, 80), (90, 190, 255), (120, 220, 120), (240, 200, 70), (200, 130, 255), (255, 120, 200), (120, 220, 220), (255, 255, 255)]
+        for k, sp in enumerate(self._specs()):
+            try:
+                y = vc.fit_baseline_curve(sp["method"], seg.t, seg.n, seg.cps[:, [c]], tg, sp["degree"], sp["smooth"], sp["auto"])[:, 0]
+            except Exception as e:
+                self.info.setText(f"{sp['method']}: {e}")
+                continue
+            self.plt.plot((tg - t0) / 60.0, y, pen=pg.mkPen(cols[k % len(cols)], width=2), name=sp["method"])
+        self.plt.setLabel("bottom", "minutes into the run")
+        self.plt.setLabel("left", f"{self.chan.currentText()} cps")
+        self.info.setText(f"{len(seg.t)} background stretches from {seg.n_lines} lines, {int(seg.n.sum()):,} cycles kept, {seg.n_dropped:,} cycles skipped (washout or spikes).")
+
+    def cv(self):
+        specs = self._specs()
+        if not specs:
+            return
+        W.QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            res = vc.compare_baseline_methods(self.seg, specs, vc.pick_cv_channels(self.seg, 16))
+        finally:
+            W.QApplication.restoreOverrideCursor()
+        if not res:
+            self.info.setText("Too few background stretches to cross-validate")
+            return
+        res.sort(key=lambda r: r["chi2"])
+        self.table.setRowCount(len(res))
+        for i, r in enumerate(res):
+            m = r["spec"]["method"]
+            self.table.setItem(i, 0, W.QTableWidgetItem(vc.BASELINE_LABEL[m]))
+            self.table.setItem(i, 1, W.QTableWidgetItem(f"{r['chi2']:.2f}"))
+            self.table.setItem(i, 2, W.QTableWidgetItem(f"{r['rel_pct']:.1f}"))
+            b = W.QPushButton("Use this")
+            b.clicked.connect(lambda _c=False, sp=r["spec"]: self.use(sp))
+            self.table.setCellWidget(i, 3, b)
+        self.table.resizeColumnsToContents()
+
+    def use(self, sp):
+        w = self.win
+        w.bl_chk.setChecked(True)
+        w.bl_method.setCurrentIndex([m for m, _l in vc.BASELINE_METHODS].index(sp["method"]))
+        w.bl_flex.setValue(sp["smooth"])
+        w.bl_deg.setValue(sp["degree"])
+        w.baseline_changed()
+
+
 class QADialog(W.QDialog):
     """QA/QC of the U-Pb normalisation: every line of the primary and secondary reference materials processed like unknowns."""
 
@@ -25041,6 +25575,8 @@ class MainWindow(W.QMainWindow):
         v.addLayout(hr)
         v.addWidget(fill_body)
 
+        v.addWidget(self._baseline_widget())
+
         v.addWidget(W.QLabel("Channels to keep"))
         r = W.QHBoxLayout()
         r.addWidget(W.QLabel("Preset"))
@@ -25066,6 +25602,124 @@ class MainWindow(W.QMainWindow):
         v.addWidget(self.build_btn)
         w.setMinimumWidth(320)
         return w
+
+    def _baseline_widget(self):
+        """Baseline from the Background lines: the controls, built once for the Import tab."""
+        box = W.QWidget()
+        bv = W.QVBoxLayout(box)
+        bv.setContentsMargins(0, 0, 0, 0)
+        self.bl_chk = W.QCheckBox("Subtract baseline (Background lines)")
+        self.bl_chk.setToolTip("For files that were not background-subtracted by the instrument. The Background lines are averaged per stretch, a curve "
+                               "is fitted through them against time, and it is taken off every cycle. Counts may go negative, which keeps low channels unbiased")
+        hr = W.QHBoxLayout()
+        hr.setContentsMargins(0, 0, 0, 0)
+        hr.addWidget(self.bl_chk, 1)
+        self.bl_arrow = W.QToolButton()
+        self.bl_arrow.setArrowType(Qt.ArrowType.RightArrow)
+        self.bl_arrow.setCheckable(True)
+        self.bl_arrow.setAutoRaise(True)
+        hr.addWidget(self.bl_arrow)
+        bv.addLayout(hr)
+        body = W.QWidget()
+        f = W.QFormLayout(body)
+        f.setContentsMargins(0, 0, 0, 0)
+        self.bl_method = W.QComboBox()
+        for _m, lab in vc.BASELINE_METHODS:
+            self.bl_method.addItem(lab)
+        self.bl_method.setCurrentIndex([m for m, _l in vc.BASELINE_METHODS].index(vc.BaselineSettings().method))
+        self.bl_flex = W.QDoubleSpinBox()
+        self.bl_flex.setRange(0.0, 1.0)
+        self.bl_flex.setSingleStep(0.1)
+        self.bl_flex.setValue(vc.BaselineSettings().smooth)
+        self.bl_flex.setToolTip("0 is stiff, 1 follows every background stretch (smoothing spline and local linear fit)")
+        self.bl_auto = W.QCheckBox("auto stiffness (smoothing spline)")
+        self.bl_deg = W.QSpinBox()
+        self.bl_deg.setRange(2, 8)
+        self.bl_deg.setValue(vc.BaselineSettings().degree)
+        self.bl_skip = W.QDoubleSpinBox()
+        self.bl_skip.setRange(0.0, 10.0)
+        self.bl_skip.setSingleStep(0.25)
+        self.bl_skip.setSuffix(" s")
+        self.bl_skip.setValue(vc.BaselineSettings().skip_s)
+        self.bl_skip.setToolTip("Dropped from the start of every Background stretch, where the line before it is still washing out")
+        self.bl_rej = W.QCheckBox("drop spikes in the background")
+        self.bl_rej.setChecked(True)
+        f.addRow("Fit", self.bl_method)
+        f.addRow("Flexibility", self.bl_flex)
+        f.addRow("", self.bl_auto)
+        f.addRow("Degree", self.bl_deg)
+        f.addRow("Skip at start", self.bl_skip)
+        f.addRow("", self.bl_rej)
+        b = W.QPushButton("Compare fits...")
+        b.clicked.connect(self.baseline_compare)
+        f.addRow("", b)
+        self.bl_lbl = W.QLabel("")
+        self.bl_lbl.setWordWrap(True)
+        f.addRow(self.bl_lbl)
+        body.setVisible(False)
+        bv.addWidget(body)
+        self.bl_arrow.toggled.connect(lambda on: (body.setVisible(on), self.bl_arrow.setArrowType(Qt.ArrowType.DownArrow if on else Qt.ArrowType.RightArrow)))
+        for w in (self.bl_chk, self.bl_auto, self.bl_rej):
+            w.toggled.connect(lambda _x: self.baseline_changed())
+        self.bl_method.currentIndexChanged.connect(lambda _i: self.baseline_changed())
+        for w in (self.bl_flex, self.bl_deg, self.bl_skip):
+            w.valueChanged.connect(lambda _x: self.baseline_changed())
+        return box
+
+    def baseline_changed(self):
+        if getattr(self, "_bl_busy", False):
+            return
+        meth = vc.BASELINE_METHODS[self.bl_method.currentIndex()][0]
+        self.s.set_baseline(enabled=self.bl_chk.isChecked(), method=meth, smooth=float(self.bl_flex.value()), auto=self.bl_auto.isChecked(),
+                            degree=int(self.bl_deg.value()), skip_s=float(self.bl_skip.value()), reject=self.bl_rej.isChecked())
+        self.refresh_baseline_ui()
+
+    def refresh_baseline_ui(self):
+        """Show the baseline state: how many Background lines there are, and whether the map has to be rebuilt."""
+        st = self.s.baseline.settings
+        self._bl_busy = True
+        try:
+            if self.bl_chk.isChecked() != st.enabled:
+                self.bl_chk.setChecked(st.enabled)
+            self.bl_method.setCurrentIndex([m for m, _l in vc.BASELINE_METHODS].index(st.method))
+            self.bl_flex.setValue(st.smooth)
+            self.bl_auto.setChecked(st.auto)
+            self.bl_deg.setValue(st.degree)
+            self.bl_skip.setValue(st.skip_s)
+            self.bl_rej.setChecked(st.reject)
+        finally:
+            self._bl_busy = False
+        nbg = sum(vc.is_background_line(i) for i in (self.s.infos or []))
+        txt = f"{nbg} Background lines in the file." if nbg else "This file has no Background lines, so there is nothing to subtract."
+        if st.enabled and nbg and self.s.map is not None and vc.interf_stale(self.s):
+            txt += " Rebuild the map to apply."
+        if st.enabled and nbg:
+            txt += " Learn the interference corrections again after switching the baseline on or off."
+        self.bl_lbl.setText(txt)
+
+    def prepare_baseline(self):
+        """Reduce the Background lines before a build so the progress shows here and not as a stall inside the first line read."""
+        bl = self.s.baseline
+        if not bl.active():
+            return
+        W.QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            bl.curve()
+        finally:
+            W.QApplication.restoreOverrideCursor()
+        self.bl_lbl.setText(bl.note)
+
+    def baseline_compare(self):
+        if self.s.source is None or not self.s.infos:
+            raise ValueError("Open a .vit file first")
+        W.QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            seg = self.s.baseline.segments()
+        finally:
+            W.QApplication.restoreOverrideCursor()
+        if not seg.ok:
+            raise ValueError("This file has no Background lines")
+        BaselineDialog(self).exec()
 
     def _fill_widget(self):
         """Replace null (fill gaps): the controls, built once for the Import tab."""
@@ -26014,6 +26668,7 @@ class MainWindow(W.QMainWindow):
     def populate_lines(self):
         if not self.s.infos:
             return
+        self.refresh_baseline_ui()
         key = (lambda i: (i.line_number, i.member)) if self.order_box.currentIndex() == 1 else (lambda i: (i.start_y, i.line_number))
         self.line_rows = sorted(self.s.infos, key=key)
         t = self.lines
@@ -26249,6 +26904,7 @@ class MainWindow(W.QMainWindow):
         if not labels:
             raise ValueError("Tick at least one channel")
         order = "line" if self.order_box.currentIndex() == 1 else "y"
+        self.prepare_baseline()
         dlg = W.QProgressDialog("Reading lines...", "", 0, 100, self)
         dlg.setCancelButton(None)
         dlg.setWindowModality(Qt.WindowModality.WindowModal)
