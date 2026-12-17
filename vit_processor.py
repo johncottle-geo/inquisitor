@@ -14287,6 +14287,102 @@ def draw_box(p, x, b, col, width=0.5, outliers=True, mean=True):
 
 
 
+class _StayOpenMenu(W.QMenu):
+    """A menu whose ticks can be changed one after another without it closing."""
+    def mouseReleaseEvent(self, e):
+        act = self.actionAt(e.pos())
+        if act is not None and act.isCheckable() and act.isEnabled():
+            act.trigger()
+            return
+        super().mouseReleaseEvent(e)
+
+
+class OnlyPicker(W.QToolButton):
+    """'Show only within': tick one or several minerals (or the unassigned pixels), or tick 'outside' to show everything else."""
+    changed = QtCore.pyqtSignal()
+
+    def __init__(self):
+        super().__init__()
+        self.setPopupMode(W.QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.setSizePolicy(W.QSizePolicy.Policy.Expanding, W.QSizePolicy.Policy.Fixed)
+        self.setStyleSheet("text-align: left;")
+        self._menu = _StayOpenMenu(self)
+        self.setMenu(self._menu)
+        self._keys, self._outside = [], False
+        self.set_items([])
+
+    def set_items(self, names):
+        keep = [k for k in self._keys if k == UNASSIGNED or k in names]
+        self._keys = keep
+        m = self._menu
+        m.clear()
+        for key, label in [(UNASSIGNED, "unassigned pixels")] + [(n, n) for n in names]:
+            a = m.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(key in keep)
+            a.toggled.connect(lambda on, k=key: self._toggle(k, on))
+        m.addSeparator()
+        self._out = m.addAction("outside the ticked ones (invert)")
+        self._out.setCheckable(True)
+        self._out.setChecked(self._outside)
+        self._out.toggled.connect(self._set_outside)
+        clr = m.addAction("clear (all pixels)")
+        clr.triggered.connect(self.clear)
+        self._label()
+
+    def _toggle(self, key, on):
+        if on and key not in self._keys:
+            self._keys.append(key)
+        if not on and key in self._keys:
+            self._keys.remove(key)
+        self._label()
+        self.changed.emit()
+
+    def _set_outside(self, on):
+        self._outside = bool(on)
+        self._label()
+        self.changed.emit()
+
+    def clear(self):
+        self._keys, self._outside = [], False
+        for a in self._menu.actions():
+            if a.isCheckable():
+                a.blockSignals(True)
+                a.setChecked(False)
+                a.blockSignals(False)
+        self._label()
+        self.changed.emit()
+
+    def _label(self):
+        if not self._keys:
+            self.setText("all pixels")
+            return
+        nm = " + ".join("unassigned" if k == UNASSIGNED else k for k in self._keys)
+        self.setText(("outside " if self._outside else "") + (nm if len(nm) < 40 else f"{len(self._keys)} selected"))
+
+    def keys(self):
+        return list(self._keys)
+
+    def outside(self):
+        return self._outside
+
+    def currentData(self):                     # kept so older code can ask "is a selection active?"
+        return "sel" if self._keys else ""
+
+    def select(self, keys, outside=False):
+        self._keys, self._outside = list(keys), bool(outside)
+        for a in self._menu.actions():
+            if a.isCheckable() and a is not self._out:
+                a.blockSignals(True)
+                a.setChecked(self._menu.actions().index(a) >= 0 and a.text() in [("unassigned pixels" if k == UNASSIGNED else k) for k in self._keys])
+                a.blockSignals(False)
+        self._out.blockSignals(True)
+        self._out.setChecked(self._outside)
+        self._out.blockSignals(False)
+        self._label()
+        self.changed.emit()
+
+
 class LayerBox(W.QComboBox):
     """Editable combo listing channels, derived layers and ppm layers. Free expressions are allowed."""
     changed = QtCore.pyqtSignal()
@@ -26961,8 +27057,7 @@ class MainWindow(W.QMainWindow):
         self.scale_box = W.QComboBox()
         self.scale_box.addItems(["linear", "log10", "sqrt"])
         f.addRow("Scale", self.scale_box)
-        self.only_box = W.QComboBox()
-        self.only_box.addItem("all pixels", "")
+        self.only_box = OnlyPicker()
         f.addRow("Show only within", self.only_box)
         pc_row = W.QWidget()
         r = W.QHBoxLayout(pc_row)
@@ -27103,7 +27198,7 @@ class MainWindow(W.QMainWindow):
         self.man_hi.editingFinished.connect(self._levels_edited)
         self.invert_chk.toggled.connect(lambda c: self.view.vb.invertY(c))
         self.view.vb.invertY(self.invert_chk.isChecked())
-        self.only_box.currentIndexChanged.connect(lambda _: self.refresh_display())
+        self.only_box.changed.connect(self.refresh_display)
         return w
 
     def sync_find_layers(self):
@@ -28396,25 +28491,19 @@ class MainWindow(W.QMainWindow):
     def only_mask(self):
         if not self.s.map:
             return None
-        key = self.only_box.currentData()
-        if not key:
+        keys = self.only_box.keys()
+        if not keys:
             return None
-        if key == UNASSIGNED:
-            return self.s.unassigned()
-        ph = self.s.phases.get(key)
-        return ph.mask if ph is not None else None
+        sel = np.zeros(self.s.map.valid.shape, bool)
+        for key in keys:
+            if key == UNASSIGNED:
+                sel |= self.s.unassigned()
+            elif key in self.s.phases:
+                sel |= self.s.phases[key].mask
+        return (~sel & self.s.map.valid) if self.only_box.outside() else sel
 
     def refresh_only_combo(self):
-        cur = self.only_box.currentData() or ""
-        self.only_box.blockSignals(True)
-        self.only_box.clear()
-        self.only_box.addItem("all pixels", "")
-        self.only_box.addItem("unassigned pixels", UNASSIGNED)
-        for n in self.s.phases:
-            self.only_box.addItem(n, n)
-        idx = self.only_box.findData(cur)
-        self.only_box.setCurrentIndex(idx if idx >= 0 else 0)
-        self.only_box.blockSignals(False)
+        self.only_box.set_items(list(self.s.phases))
 
     def refresh_overlays(self):
         s = self.s
