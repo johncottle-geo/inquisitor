@@ -13991,16 +13991,16 @@ def theme_fonts():
     """(sans, mono) families for the Print shop theme: the first of each list that is installed."""
     have = set(QtGui.QFontDatabase.families())
     pick = lambda opts: next((f for f in opts if f in have), opts[-1])
-    return pick(("IBM Plex Sans", "Helvetica Neue", "Segoe UI", "DejaVu Sans")), pick(("IBM Plex Mono", "Menlo", "Consolas", "DejaVu Sans Mono"))
+    sans = pick(("Helvetica Neue", "Helvetica", "Arial", "Segoe UI", "DejaVu Sans"))
+    return sans, sans                                 # one family for everything, tables and numbers included
 
 
 QSS_PRINTSHOP = """
 QWidget { font-family: "@sans"; }
-QDoubleSpinBox, QSpinBox, QTableWidget, QTableView, QTreeWidget { font-family: "@mono"; }
 QToolTip { background: @panel; color: @ink; border: 1px solid @ink; padding: 3px; }
 QMenuBar { background: @bg; border-bottom: 2px solid @ink; }
 QMenu { background: @panel; border: 1px solid @ink; }
-QStatusBar { background: @panel; color: @muted; border-top: 2px solid @ink; font-family: "@mono"; font-size: 11px; }
+QStatusBar { background: @panel; color: @muted; border-top: 2px solid @ink; font-size: 11px; }
 QGroupBox { border: 1px solid @ink; border-radius: 0px; }
 QTabWidget::pane { border: 1px solid @ink; border-radius: 0px; }
 QTabBar::tab { background: @panel; color: @ink; border: 1px solid @ink; border-bottom: none; border-radius: 0px; margin-right: -1px; padding: 5px 14px; }
@@ -26883,7 +26883,7 @@ class MainWindow(W.QMainWindow):
         self.fill_arrow.setToolTip("Show the settings in the main window")
         self.fill_arrow.toggled.connect(self.show_fill_view)
         self.fill_row = self._option_row("Replace null", self.fill_auto, self.fill_arrow)
-        self.fill_row.setVisible(False)                      # nothing to fill until a map exists
+        self._sync_fill_row()
         v.addWidget(self.fill_row)
         self.build_btn = W.QPushButton("Build map")
         self.build_btn.setObjectName("primary")
@@ -27032,6 +27032,9 @@ class MainWindow(W.QMainWindow):
         self.fill_scope.addItems(["Displayed layer only", "All layers (global)"])
         self.fill_scope.setCurrentIndex(1)
         b_fill, b_undo = W.QPushButton("Replace null"), W.QPushButton("Restore original")
+        self.fill_buttons = (b_fill, b_undo)                 # the hand fill and undo need a map; the switch and settings do not
+        for b_ in self.fill_buttons:
+            b_.setToolTip("Build a map first")
         b_fill.clicked.connect(self.replace_null_clicked)
         b_undo.clicked.connect(self.restore_null_clicked)
         r = W.QHBoxLayout()
@@ -28284,11 +28287,11 @@ class MainWindow(W.QMainWindow):
         self.fill_msg.setText("Filled gaps automatically after the build")
 
     def _sync_fill_row(self):
-        """Replace null is offered only while a map exists."""
-        if getattr(self, "fill_row", None) is not None:
-            self.fill_row.setVisible(bool(self.s.map))
-        if not self.s.map and getattr(self, "fill_view", None) is not None and self.centre_stack.currentWidget() is self.fill_view:
-            self._centre_to(self.vsplit)
+        """Replace null is always on offer. Filling or restoring by hand needs a map, so those two buttons wait for one."""
+        have = bool(self.s.map)
+        for b_ in getattr(self, "fill_buttons", ()):
+            b_.setEnabled(have)
+            b_.setToolTip("" if have else "Build a map first")
 
     def after_build(self, plan, stay=False):
         s, g = self.s, self.s.map.geom
