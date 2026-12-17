@@ -27679,6 +27679,7 @@ class MainWindow(W.QMainWindow):
             t.setCellWidget(r, 2, cb)
             rm = W.QTableWidgetItem("")
             rm.setFlags(ro)
+            t.removeCellWidget(r, 3)   # a box from an earlier refresh would otherwise stay in this row
             t.setItem(r, 3, rm)
             if k[0] == "standard":
                 known = sorted(self.s.rm_table)
