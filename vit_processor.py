@@ -27855,14 +27855,26 @@ class MainWindow(W.QMainWindow):
         self.min_alpha.valueChanged.connect(lambda _v: self.refresh_overlays())
         r.addWidget(self.min_alpha, 1)
         dv.addLayout(r)
-        iv.addWidget(self._identify_group())
+        try:
+            ident = self._identify_group()
+        except Exception:
+            import traceback
+            _log_error("Identify section", traceback.format_exc())
+            ident = None
+        if ident is not None:
+            iv.addWidget(ident)
         self.sep_group = self._separate_group()
         iv.addWidget(self._minerals_list_group())
         iv.addWidget(self.sep_group)
-        self.manual_fold = Fold("Manual tools: find pixels yourself (click a grain, recipe, threshold, rules, biplot, draw, find inclusions)")
-        self.manual_fold.add(self._find_group(dispw))
-        self.manual_fold.add(self._result_bar())
-        iv.addWidget(self.manual_fold)
+        if ident is not None:
+            self.manual_fold = Fold("Manual tools: find pixels yourself (click a grain, recipe, threshold, rules, biplot, draw, find inclusions)")
+            self.manual_fold.add(self._find_group(dispw))
+            self.manual_fold.add(self._result_bar())
+            iv.addWidget(self.manual_fold)
+        else:                                  # the guided section failed to build: keep the manual tools open as before
+            self.manual_fold = Fold("Manual tools", True)
+            iv.addWidget(self._find_group(dispw))
+            iv.addWidget(self._result_bar())
         iv.addStretch(1)
         sa = self.min_scroll = W.QScrollArea()
         sa.setWidgetResizable(True)
@@ -31457,10 +31469,26 @@ class MainWindow(W.QMainWindow):
         self.statusBar().showMessage("Session loaded")
 
 
+def _log_error(where, text):
+    """Keep a copy of an error where the person can find it: ~/Inquisitor_error.log."""
+    try:
+        with open(os.path.join(os.path.expanduser("~"), "Inquisitor_error.log"), "a", encoding="utf-8") as f:
+            f.write(f"--- {where} ---\n{text}\n")
+    except OSError:
+        pass
+
+
 def main():
     app = W.QApplication.instance() or W.QApplication(sys.argv)
     app.setStyle("Fusion")
-    win = MainWindow()
+    try:
+        win = MainWindow()
+    except Exception:
+        import traceback
+        tb = traceback.format_exc()
+        _log_error("Start-up", tb)
+        W.QMessageBox.critical(None, "Inquisitor could not start", "The window could not be built. The error was saved to Inquisitor_error.log in your home folder.\n\n" + tb[-1500:])
+        return
     win.show()
     try:
         win.apply_row_order(QtCore.QSettings("LASS", "VitProcessor").value("row_order", "Starting Y"))
