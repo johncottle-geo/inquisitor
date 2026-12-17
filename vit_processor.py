@@ -5335,10 +5335,17 @@ def _lib_masses():
     return m
 
 
+def _hsv_to_rgb(h, s, v):
+    """Plain HSV to RGB (all 0..1). The packaged app does not carry the colorsys module."""
+    i = int(h * 6.0) % 6
+    f = h * 6.0 - int(h * 6.0)
+    p, q, t = v * (1.0 - s), v * (1.0 - f * s), v * (1.0 - (1.0 - f) * s)
+    return [(v, t, p), (q, v, p), (p, v, t), (p, q, v), (t, p, v), (v, p, q)][i]
+
+
 def build_mineral_library():
     """{name: record}. A record holds group, formula, comp (atoms per formula), wt (element weight percent), oxide_total, key, trace, absent,
     color, is_el and is_ppm (the internal standard: the major element that is most often measured, in ppm)."""
-    import colorsys
     mass = _lib_masses()
     lib = {}
     for i, (name, group, formula, key, trace, absent) in enumerate(_MINERAL_ROWS):
@@ -5356,7 +5363,7 @@ def build_mineral_library():
         meas = [e for e in key_t if e in wt and e not in ("O", "H", "C", "F", "Cl")]
         is_el = max(meas, key=lambda e: wt[e]) if meas else None
         h = (i * 0.61803398875) % 1.0
-        r, g, b = colorsys.hsv_to_rgb(h, 0.62 if group != "Accessory" else 0.8, 0.92)
+        r, g, b = _hsv_to_rgb(h, 0.62 if group != "Accessory" else 0.8, 0.92)
         lib[name] = dict(group=group, formula=formula, comp=comp, wt=wt, oxide_total=float(min(ox, 100.0)), key=key_t, trace=trace_t,
                          absent=absent_t, color=(int(r * 255), int(g * 255), int(b * 255)), is_el=is_el,
                          is_ppm=float(wt[is_el] * 1e4) if is_el else None)
@@ -5503,7 +5510,10 @@ def identify_minerals(sess, candidates, min_px=6, floor=1.0, progress=None, max_
         els = [e for e, _ in sess.informative_elements(floor, rest)]
         if len(els) >= 2:
             from sklearn.cluster import KMeans
-            from sklearn.metrics import silhouette_score
+            try:
+                from sklearn.metrics import silhouette_score
+            except Exception:
+                silhouette_score = None
             logs = {e: sess.element_log(e, floor) for e in els}
             ok = rest.copy()
             for e in els:
@@ -5518,7 +5528,7 @@ def identify_minerals(sess, candidates, min_px=6, floor=1.0, progress=None, max_
             for k in range(2, kmax + 1):
                 say(f"Choosing the number of groups ({k} of {kmax})", 50 + 20 * (k - 2) / max(kmax - 1, 1))
                 lab_s = KMeans(k, n_init=3, random_state=0).fit_predict(sub)
-                if len(set(lab_s)) > 1:
+                if silhouette_score is not None and len(set(lab_s)) > 1:
                     sc = float(silhouette_score(sub, lab_s))
                     if sc > best_s + 0.02:
                         best_k, best_s = k, sc
@@ -27858,8 +27868,7 @@ class MainWindow(W.QMainWindow):
         try:
             ident = self._identify_group()
         except Exception:
-            import traceback
-            _log_error("Identify section", traceback.format_exc())
+            _log_error("Identify section", _tb_text())
             ident = None
         if ident is not None:
             iv.addWidget(ident)
@@ -31469,6 +31478,14 @@ class MainWindow(W.QMainWindow):
         self.statusBar().showMessage("Session loaded")
 
 
+def _tb_text():
+    try:
+        import traceback
+        return traceback.format_exc()
+    except Exception:
+        return repr(sys.exc_info()[1])
+
+
 def _log_error(where, text):
     """Keep a copy of an error where the person can find it: ~/Inquisitor_error.log."""
     try:
@@ -31484,8 +31501,7 @@ def main():
     try:
         win = MainWindow()
     except Exception:
-        import traceback
-        tb = traceback.format_exc()
+        tb = _tb_text()
         _log_error("Start-up", tb)
         W.QMessageBox.critical(None, "Inquisitor could not start", "The window could not be built. The error was saved to Inquisitor_error.log in your home folder.\n\n" + tb[-1500:])
         return
