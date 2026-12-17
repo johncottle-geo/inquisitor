@@ -14691,7 +14691,7 @@ class ChannelTree(CheckList):
                 leaf(None, v[0][1])
             elif len(v) > 1:
                 par = W.QTreeWidgetItem(self.list)
-                par.setText(0, f"{el}  ({len(v)} isotopes)")
+                par.setText(0, el)
                 par.setData(0, Qt.ItemDataRole.UserRole, None)
                 par.setFlags(flags | Qt.ItemFlag.ItemIsAutoTristate)
                 for _m, lab in v:
@@ -21379,7 +21379,12 @@ class BaselineView(W.QWidget):
     def kept(self):
         bl = self.win.s.baseline
         want = self.win.chan_list.checked()
-        return [l for l in want if l in (bl.labels or [])]
+        have = set(bl.labels or [])
+
+        def key(l):
+            m = re.match(r"^(\d+)([A-Z][a-z]?)", str(l))
+            return (0, int(m.group(1)), str(l)) if m else (1, 0, str(l))      # isotopes by mass, anything else (totals) after
+        return sorted((l for l in want if l in have), key=key)
 
     def refresh(self):
         """Read the Background stretches and rebuild the table for the isotopes that are ticked."""
