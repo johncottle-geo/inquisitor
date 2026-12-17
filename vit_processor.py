@@ -27874,7 +27874,7 @@ class MainWindow(W.QMainWindow):
         wf = W.QWidget()
         wr = W.QHBoxLayout(wf)
         wr.setContentsMargins(0, 0, 0, 0)
-        wr.addWidget(W.QLabel("Approach"))
+        wr.addWidget(W.QLabel("Find minerals by"))
         self.wf_auto = W.QRadioButton("Semi-automated (identify from the library)")
         self.wf_manual = W.QRadioButton("Manual (find pixels yourself)")
         self.wf_auto.setToolTip("Tick the minerals you expect and let the program propose them. You review every name before it is saved")
