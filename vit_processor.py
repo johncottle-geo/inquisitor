@@ -26819,7 +26819,9 @@ class MainWindow(W.QMainWindow):
         self.fill_arrow.setAutoRaise(True)
         self.fill_arrow.setToolTip("Show the settings in the main window")
         self.fill_arrow.toggled.connect(self.show_fill_view)
-        v.addWidget(self._option_row("Replace null", self.fill_auto, self.fill_arrow))
+        self.fill_row = self._option_row("Replace null", self.fill_auto, self.fill_arrow)
+        self.fill_row.setVisible(False)                      # nothing to fill until a map exists
+        v.addWidget(self.fill_row)
         self.build_btn = W.QPushButton("Build map")
         self.build_btn.setObjectName("primary")
         self.build_btn.clicked.connect(self.build_map)
@@ -27891,6 +27893,7 @@ class MainWindow(W.QMainWindow):
         self.refresh_baseline_ui()
         self.view.set_image("base", None)
         self.refresh_phases()
+        self._sync_fill_row()
         raw_note = ""
         if getattr(self.s.source, "raw", False):
             raw_note = " (raw Vitesse files" + (", gas blank subtracted" if self.s.source.subtract_blank else "") + ")"
@@ -28217,8 +28220,16 @@ class MainWindow(W.QMainWindow):
                      self.fill_y.value(), self.fill_surr.isChecked(), self.fill_passes.value())
         self.fill_msg.setText("Filled gaps automatically after the build")
 
+    def _sync_fill_row(self):
+        """Replace null is offered only while a map exists."""
+        if getattr(self, "fill_row", None) is not None:
+            self.fill_row.setVisible(bool(self.s.map))
+        if not self.s.map and getattr(self, "fill_view", None) is not None and self.centre_stack.currentWidget() is self.fill_view:
+            self._centre_to(self.vsplit)
+
     def after_build(self, plan, stay=False):
         s, g = self.s, self.s.map.geom
+        self._sync_fill_row()
         if hasattr(self, "fill_view") and self.centre_stack.currentWidget() is not self.vsplit:
             self._centre_to(self.vsplit)
         self.auto_fill()
