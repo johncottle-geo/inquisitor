@@ -17710,13 +17710,31 @@ class GalleryView(W.QWidget):
     def __init__(self, main):
         super().__init__()
         self.main = main
-        lay = W.QHBoxLayout(self)
-        lay.setContentsMargins(4, 4, 4, 4)
-        left = W.QVBoxLayout()
-        back = W.QPushButton("Back to map")
+        outer = W.QVBoxLayout(self)
+        outer.setContentsMargins(4, 4, 4, 4)
+        top = W.QHBoxLayout()
+        back = W.QPushButton("Close gallery")
+        back.setToolTip("Back to the map")
         back.clicked.connect(lambda: main._centre_to(main.vsplit))
-        left.addWidget(back)
-        self.pick = CheckList(element_box=True)
+        top.addWidget(back)
+        b = W.QPushButton("Render (max 50)")
+        top.addWidget(b)
+        b_exp = W.QPushButton("Export gallery...")
+        b_exp.setToolTip("Save the gallery as a PNG or JPEG, exactly as arranged here")
+        b_exp.clicked.connect(self.export)
+        top.addWidget(b_exp)
+        self.g_res = W.QComboBox()
+        self.g_res.addItems(["1x (as shown)", "2x", "3x"])
+        self.g_res.setCurrentIndex(1)
+        self.g_res.setToolTip("Size of the exported picture compared with what is on screen")
+        top.addWidget(self.g_res)
+        top.addStretch(1)
+        outer.addLayout(top)
+        lay = W.QHBoxLayout()
+        outer.addLayout(lay, 1)
+        left = W.QVBoxLayout()
+        self.pick = CheckList()
+        self.pick.filter.setVisible(False)
         self.pick.set_items(main.s.layer_names(), [])
         self.pick.setMaximumWidth(230)
         left.addWidget(self.pick, 1)
@@ -17730,19 +17748,6 @@ class GalleryView(W.QWidget):
         for c in (self.g_scale, self.g_bar, self.g_title):
             left.addWidget(c)
             c.toggled.connect(lambda _=False: self.render() if self._tiles else None)
-        b = W.QPushButton("Render (max 50)")
-        left.addWidget(b)
-        self.g_res = W.QComboBox()
-        self.g_res.addItems(["1x (as shown)", "2x", "3x"])
-        self.g_res.setCurrentIndex(1)
-        self.g_res.setToolTip("Size of the exported picture compared with what is on screen")
-        b_exp = W.QPushButton("Export gallery...")
-        b_exp.setToolTip("Save the gallery as a PNG, exactly as arranged here")
-        b_exp.clicked.connect(self.export)
-        r = W.QHBoxLayout()
-        r.addWidget(b_exp, 1)
-        r.addWidget(self.g_res)
-        left.addLayout(r)
         lay.addLayout(left, 0)
         self.host = _TileHost(self._layout_tiles)
         lay.addWidget(self.host, 1)
@@ -17753,7 +17758,6 @@ class GalleryView(W.QWidget):
         self._regrid.setSingleShot(True)
         self._regrid.timeout.connect(self._maybe_regrid)
         b.clicked.connect(self.render)
-        self.pick.elem_edit.returnPressed.connect(self.render)
 
     @safe
     def export(self):
@@ -17782,6 +17786,20 @@ class GalleryView(W.QWidget):
         if not pm.save(p):
             raise ValueError(f"Could not write {p}")
         self.main.statusBar().showMessage(f"Gallery saved to {p} ({pm.width()} x {pm.height()} px)")
+
+    def _data_rect(self, full):
+        """The rectangle (in map units) around the pixels that hold data, so empty corners of the scan area are left out of every tile."""
+        try:
+            valid = np.asarray(self.main.s.map.valid, bool)
+            ny, nx = valid.shape
+            rows, cols = np.where(valid)
+            if not rows.size:
+                return full
+            i0, i1, j0, j1 = rows.min(), rows.max() + 1, cols.min(), cols.max() + 1
+            return QtCore.QRectF(full.left() + full.width() * j0 / nx, full.top() + full.height() * i0 / ny,
+                                 full.width() * (j1 - j0) / nx, full.height() * (i1 - i0) / ny)
+        except Exception:
+            return full
 
     def refresh_names(self):
         """The layer list as it is now (layers come and go), keeping the ticks that still exist."""
@@ -17854,7 +17872,9 @@ class GalleryView(W.QWidget):
         if not specs:
             return
         n = len(specs)
-        self._rect = rect = QtCore.QRectF(m.view.rect)
+        full = QtCore.QRectF(m.view.rect)
+        rect = self._data_rect(full)         # the part of the map that holds data: a skewed scan does not fill its bounding box
+        self._rect = rect
         self._cols = self._best_cols(n)
         lut = get_lut(m.cmap_box.currentText(), m.rev_chk.isChecked())
         st = bg_style(m.bg_box.currentText())
@@ -17882,7 +17902,7 @@ class GalleryView(W.QWidget):
             lo, hi = auto_levels(a, m.p_lo.value(), m.p_hi.value())
             it = pg.ImageItem()
             it.setImage(to_rgba(a, lut, lo, hi), autoLevels=False)
-            it.setRect(rect)
+            it.setRect(full)
             p.addItem(it)
             if self.g_title.isChecked():                       # inside the top-left corner of the map, so it can never drift away from it
                 tx = pg.TextItem(sp, color=st["fg"], anchor=(0, 0), fill=pg.mkBrush(*st["halo"][:3], 150))
