@@ -1017,6 +1017,8 @@ class BaselineSettings:
     reject: bool = True          # drop cycles whose total signal is far above the stretch's median (a spike, a late tail)
     grid_s: float = 0.5          # spacing of the precomputed curve, seconds (widened for very long runs)
     overrides: dict = field(default_factory=dict)      # isotope label -> spec string, for isotopes whose fit the user set by hand
+    auto_skip: bool = True       # choose the skip at the start separately for each isotope (the preferred one), else use skip_s for all
+    skip_overrides: dict = field(default_factory=dict)  # isotope label -> skip in seconds, for isotopes whose skip the user set by hand
 
     def to_dict(self):
         return asdict(self)
@@ -1028,6 +1030,7 @@ class BaselineSettings:
             if k in s.__dict__:
                 setattr(s, k, type(s.__dict__[k])(v) if not isinstance(s.__dict__[k], bool) else bool(v))
         s.overrides = {str(k): str(v) for k, v in dict(s.overrides or {}).items()}
+        s.skip_overrides = {str(k): float(v) for k, v in dict(s.skip_overrides or {}).items()}
         return s
 
     def signature(self):
@@ -1040,7 +1043,8 @@ class BaselineSettings:
 
     def fit_key(self):
         return (self.method, int(self.degree), round(float(self.smooth), 4), bool(self.auto), round(float(self.grid_s), 3),
-                tuple(sorted((str(k), str(v)) for k, v in (self.overrides or {}).items())))
+                tuple(sorted((str(k), str(v)) for k, v in (self.overrides or {}).items())), bool(self.auto_skip),
+                tuple(sorted((str(k), float(v)) for k, v in (self.skip_overrides or {}).items())))
 
 
 def app_version():
@@ -1309,6 +1313,10 @@ def pick_cv_channels(seg, k=16):
     return [seg.labels[order[i]] for i in pick]
 
 
+SKIP_GRID = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]            # skips tried for the automatic choice of the skip at the start
+SKIP_ALL = [round(0.25 * k, 2) for k in range(11)]             # skips offered in the lists
+
+
 def auto_specs(degree=3):
     """The fits the automatic choice tries (the polynomial at the degree set in the settings)."""
     return [f"poly:{int(degree)}" if x.startswith("poly") else x for x in AUTO_SPECS]
@@ -1353,12 +1361,14 @@ class BaselineModel:
         self.no_bg = False              # set once the file is known to have no Background lines
         self.channels = None            # the isotopes the map will keep (the automatic choice is made for these); None means all
         self._auto = None               # (seg_key, channels, choice, score)
+        self._skipc = None              # (key, preferred skip per isotope, {isotope: {skip: score}})
 
     def set_channels(self, labels):
         labels = tuple(labels) if labels else None
         if labels != self.channels:
             self.channels = labels
             self._auto = None
+            self._skipc = None
             self._curve = None
 
     def invalidate(self):
@@ -1366,16 +1376,72 @@ class BaselineModel:
             self._seg.clear()
             self._curve = None
             self._auto = None
+            self._skipc = None
             self.no_bg = False
+
+    def segs_for(self, skip):
+        """The Background stretches reduced with this skip. A skip not read yet is read together with all the skips offered in the lists."""
+        with self._lock:
+            sk = round(float(skip), 3)
+            if (sk, bool(self.settings.reject)) not in self._seg:
+                self.ensure_skips(sorted(set(SKIP_ALL) | {sk}))
+            return self._seg[(sk, bool(self.settings.reject))]
+
+    def skip_choice(self):
+        """(preferred skip per isotope, {isotope: {skip: score}}). Every skip of SKIP_GRID is scored with one flexible fit (LOWESS 0.9) by cross-validation,
+        and the shortest skip within 5 percent of the best score is preferred, since a shorter skip keeps more cycles."""
+        with self._lock:
+            key = (bool(self.settings.reject), self.channels)
+            if self._skipc is None or self._skipc[0] != key:
+                chans = list(self.channels) if self.channels else list(self.labels)
+                segs = self.ensure_skips(SKIP_GRID)
+                table = {}
+                for sk, sg in segs.items():
+                    if not sg.ok or len(sg.t) < 8:
+                        continue
+                    r = compare_baseline_methods(sg, [parse_spec("lowess:0.9")], chans)
+                    if r:
+                        for l, v in zip(r[0]["channels"], r[0]["per_channel"]):
+                            table.setdefault(l, {})[sk] = float(v)
+                pref = {}
+                for l, d in table.items():
+                    good = {k: v for k, v in d.items() if np.isfinite(v)}
+                    if good:
+                        best = min(good.values())
+                        pref[l] = min(k for k, v in good.items() if v <= best * 1.05 + 1e-12)
+                self._skipc = (key, pref, table)
+            return self._skipc[1], self._skipc[2]
+
+    def skips(self):
+        """{isotope: skip in use}: the hand-set value, else the preferred one (when the skip is chosen automatically), else the common skip."""
+        st = self.settings
+        pref = self.skip_choice()[0] if st.auto_skip and self.source is not None else {}
+        return {l: round(float((st.skip_overrides or {}).get(l, pref.get(l, st.skip_s))), 3) for l in self.labels}
+
+    def seg_of(self, label):
+        sk = self.skips().get(label, self.settings.skip_s)
+        sg = self.segs_for(sk)
+        return sg if sg.ok else self.segments()
 
     def auto(self):
         """(choice, score) of the automatic per-isotope fit, computed once per set of Background stretches and channels."""
         with self._lock:
             seg = self.segments()
-            key = (self.settings.seg_key(), self.channels, int(self.settings.degree))
+            chans = list(self.channels) if self.channels else list(seg.labels)
+            sk = self.skips()
+            key = (self.settings.seg_key(), self.channels, int(self.settings.degree), tuple(sorted((l, sk[l]) for l in chans if l in sk)))
             if self._auto is None or self._auto[0] != key:
-                chans = list(self.channels) if self.channels else list(seg.labels)
-                ch, sc = auto_choose(seg, chans, degree=self.settings.degree) if seg.ok else ({}, {})
+                ch, sc = {}, {}
+                if seg.ok:
+                    by = {}
+                    for l in chans:
+                        if l in sk:
+                            by.setdefault(sk[l], []).append(l)
+                    for s_, ls in by.items():
+                        sg = self.segs_for(s_)
+                        c1, s1 = auto_choose(sg if sg.ok else seg, ls, degree=self.settings.degree)
+                        ch.update(c1)
+                        sc.update(s1)
                 self._auto = (key, ch, sc)
             return self._auto[1], self._auto[2]
 
@@ -1451,13 +1517,16 @@ class BaselineModel:
             tg = np.arange(lo, hi + step, step)
             st = self.settings
             spec = self.specs()
+            sk = self.skips()
             groups = {}
             for j, l in enumerate(seg.labels):
-                groups.setdefault(spec.get(l, "lowess:0.8"), []).append(j)
+                groups.setdefault((spec.get(l, "lowess:0.8"), sk.get(l, st.skip_s)), []).append(j)
             cur = np.zeros((len(tg), len(seg.labels)))
-            for sp, idx in groups.items():
+            for (sp, s_), idx in groups.items():
                 d = parse_spec(sp)
-                cur[:, idx] = fit_baseline_curve(d["method"], seg.t, seg.n, seg.cps[:, idx], tg, d["degree"], d["smooth"], d["auto"])
+                sg = self.segs_for(s_)
+                sg = sg if sg.ok else seg
+                cur[:, idx] = fit_baseline_curve(d["method"], sg.t, sg.n, sg.cps[:, idx], tg, d["degree"], d["smooth"], d["auto"])
             cur = np.clip(cur, 0.0, None).astype(np.float32)
             self._curve = (key, tg, cur)
             kinds = collections.Counter(spec_text(spec[l]) for l in (self.channels or seg.labels) if l in spec)
@@ -21165,19 +21234,25 @@ class BaselineView(W.QWidget):
             c.addWidget(W.QLabel(lab))
             c.addWidget(wdg)
         c.addWidget(self.c_rej)
+        self.c_auto = W.QCheckBox("preferred skip for each isotope")
+        self.c_auto.setToolTip("Step 1: choose the skip at the start separately for each isotope (the value marked * in its list, found by cross-validation). "
+                               "Off: every isotope uses the skip set here")
+        c.addWidget(self.c_auto)
         c.addStretch(1)
         v.addLayout(c)
         self.c_method.currentIndexChanged.connect(lambda _i: self._controls_changed())
         for wdg in (self.c_flex, self.c_deg, self.c_skip):
             wdg.valueChanged.connect(lambda _x: self._controls_changed())
         self.c_rej.toggled.connect(lambda _x: self._controls_changed())
+        self.c_auto.toggled.connect(lambda _x: self._controls_changed())
         sp = W.QSplitter(Qt.Orientation.Horizontal)
-        self.table = W.QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["Isotope", "Background cps", "Fit", "Score"])
+        self.table = W.QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["Isotope", "Background cps", "1. Skip at start", "2. Fit", "Score"])
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(W.QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(W.QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setToolTip("The fit for each isotope. The first entry of the drop-down is the automatic (optimised) choice, the others override it. "
+        self.table.setToolTip("Step 1 sets the skip at the start of each Background stretch, step 2 the fit, separately for each isotope. In both drop-downs "
+                              "a * marks the preferred value, chosen by cross-validation, and picking another value overrides it. "
                               "Score is the cross-validation miss in units of counting noise (1 is the best any fit could do, lower is better)")
         self.table.itemSelectionChanged.connect(self._row_changed)
         sp.addWidget(self.table)
@@ -21238,21 +21313,23 @@ class BaselineView(W.QWidget):
     # -- controls and tuning
     def _sync_controls(self):
         st = self.win.s.baseline.settings
-        for wdg in (self.c_method, self.c_flex, self.c_deg, self.c_skip, self.c_rej):
+        for wdg in (self.c_method, self.c_flex, self.c_deg, self.c_skip, self.c_rej, self.c_auto):
             wdg.blockSignals(True)
+        self.c_auto.setChecked(st.auto_skip)
         self.c_method.setCurrentIndex([m for m, _l in vc.BASELINE_METHODS].index(st.method))
         self.c_flex.setValue(st.smooth)
         self.c_deg.setValue(st.degree)
         self.c_skip.setValue(st.skip_s)
         self.c_rej.setChecked(st.reject)
-        for wdg in (self.c_method, self.c_flex, self.c_deg, self.c_skip, self.c_rej):
+        for wdg in (self.c_method, self.c_flex, self.c_deg, self.c_skip, self.c_rej, self.c_auto):
             wdg.blockSignals(False)
 
     def _controls_changed(self):
         if self._busy:
             return
         self.win.s.set_baseline(method=vc.BASELINE_METHODS[self.c_method.currentIndex()][0], smooth=float(self.c_flex.value()),
-                                degree=int(self.c_deg.value()), skip_s=float(self.c_skip.value()), reject=self.c_rej.isChecked())
+                                degree=int(self.c_deg.value()), skip_s=float(self.c_skip.value()), reject=self.c_rej.isChecked(),
+                                auto_skip=self.c_auto.isChecked())
         self._scores = {}
         self._opts.clear()
         self.win.refresh_baseline_ui()
@@ -21331,8 +21408,10 @@ class BaselineView(W.QWidget):
                 else:
                     cand = [(f, f"smooth:{f:g}") for f in (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0)]
                 for x, sp_ in cand:
-                    sc = self._score_fits(self.seg, labels, lambda l, sp_=sp_: sp_)
-                    xs.append(x), sel.append(sc.get(lab, np.nan)), med.append(float(np.nanmedian([sc.get(l, np.nan) for l in reps]))), cyc.append(int(self.seg.n.sum()))
+                    sc = {}
+                    for l in labels:
+                        sc.update(self._score_fits(bl.seg_of(l), [l], lambda l_, sp_=sp_: sp_))
+                    xs.append(x), sel.append(sc.get(lab, np.nan)), med.append(float(np.nanmedian([sc.get(l, np.nan) for l in reps]))), cyc.append(int(bl.seg_of(lab).n.sum()))
         finally:
             W.QApplication.restoreOverrideCursor()
         self.t_plot.clear()
@@ -21402,6 +21481,8 @@ class BaselineView(W.QWidget):
                 self.plt.clear()
                 self.info.setText("No lines have the Baseline role. Give the Background group the role Baseline in Import and group.")
                 return
+            pref_skip = bl.skip_choice()[0] if bl.settings.auto_skip else {}
+            skips = bl.skips()
             spec = bl.specs()
             _ch, score = bl.auto()
         finally:
@@ -21425,19 +21506,29 @@ class BaselineView(W.QWidget):
                 it = W.QTableWidgetItem(f"{float(np.median(self.seg.cps[:, c])):,.1f}")
                 it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                 t.setItem(r, 1, it)
+                sk_use = skips[l]
+                sk_pref = pref_skip.get(l)
+                kb = W.QComboBox()
+                for x in vc.SKIP_ALL:
+                    kb.addItem(("* " if sk_pref is not None and abs(x - sk_pref) < 1e-6 else "") + f"{x:g} s", x)
+                if sk_use not in vc.SKIP_ALL:
+                    kb.addItem(f"{sk_use:g} s", sk_use)
+                kb.setCurrentIndex(max(kb.findData(sk_use), 0))
+                kb.currentIndexChanged.connect(lambda _i, lab_=l, box=kb: self.set_skip(lab_, box.currentData()))
+                t.setCellWidget(r, 2, kb)
                 cb = W.QComboBox()
                 best = bl.auto()[0].get(l)
                 cb.addItem(f"optimised: {vc.spec_text(best)}" if best and st.method == "auto" else f"all: {vc.spec_text(spec[l])}", "auto")
                 for sp_ in vc.OVERRIDE_SPECS:
-                    cb.addItem(vc.spec_text(sp_), sp_)
+                    cb.addItem(("* " if sp_ == best else "") + vc.spec_text(sp_), sp_)
                 ov = (st.overrides or {}).get(l)
                 cb.setCurrentIndex(0 if not ov else max(cb.findData(ov), 0))
                 cb.currentIndexChanged.connect(lambda _i, lab_=l, box=cb: self.set_fit(lab_, box.currentData()))
-                t.setCellWidget(r, 2, cb)
+                t.setCellWidget(r, 3, cb)
                 sc = self.score_of(l, spec[l], score)
                 it = W.QTableWidgetItem("" if sc is None or not np.isfinite(sc) else f"{sc:.3g}")
                 it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-                t.setItem(r, 3, it)
+                t.setItem(r, 4, it)
             t.resizeColumnsToContents()
             if names:
                 row = names.index(keep_sel) if keep_sel in names else self.pick_default(names)
@@ -21451,10 +21542,11 @@ class BaselineView(W.QWidget):
         bl = self.win.s.baseline
         if bl.auto()[0].get(label) == spec and label in auto_score:
             return auto_score[label]
-        key = (label, spec, bl.settings.seg_key(), len(self.seg.t))
+        sg = bl.seg_of(label)
+        key = (label, spec, bl.settings.seg_key(), len(sg.t), float(bl.skips().get(label, 0)))
         cache = self.__dict__.setdefault("_scores", {})
         if key not in cache:
-            r = vc.compare_baseline_methods(self.seg, [vc.parse_spec(spec)], [label])
+            r = vc.compare_baseline_methods(sg, [vc.parse_spec(spec)], [label])
             cache[key] = float(r[0]["per_channel"][0]) if r else float("nan")
         return cache[key]
 
@@ -21474,6 +21566,22 @@ class BaselineView(W.QWidget):
             self._plotted = set()
             self.plot()
 
+    def set_skip(self, label, skip):
+        if self._busy or skip is None:
+            return
+        bl = self.win.s.baseline
+        ov = dict(bl.settings.skip_overrides or {})
+        pref = bl.skip_choice()[0].get(label) if bl.settings.auto_skip else bl.settings.skip_s
+        if pref is not None and abs(float(skip) - float(pref)) < 1e-6:
+            ov.pop(label, None)
+        else:
+            ov[label] = float(skip)
+        self.win.s.set_baseline(skip_overrides=ov)
+        self._scores = {}
+        self._opts.clear()
+        self.refresh()
+        self.win.refresh_baseline_ui()
+
     def set_fit(self, label, spec):
         if self._busy:
             return
@@ -21490,6 +21598,7 @@ class BaselineView(W.QWidget):
     def refit(self):
         bl = self.win.s.baseline
         bl._auto = None
+        bl._skipc = None
         bl._curve = None
         self._opts.clear()
         self.__dict__.pop("_scores", None)
@@ -21499,11 +21608,12 @@ class BaselineView(W.QWidget):
     def options(self, label):
         """Every option scored for one isotope, best first: list of dict(spec, chi2, rel_pct, pred)."""
         bl = self.win.s.baseline
-        key = (label, bl.settings.seg_key(), len(self.seg.t))
+        sg = bl.seg_of(label)
+        key = (label, bl.settings.seg_key(), len(sg.t), float(bl.skips().get(label, 0)))
         if key in self._opts:
             return self._opts[key]
-        specs = list(dict.fromkeys(vc.AUTO_SPECS + vc.OVERRIDE_SPECS))
-        res = vc.compare_baseline_methods(self.seg, [vc.parse_spec(x) for x in specs], [label])
+        specs = list(dict.fromkeys(vc.auto_specs(bl.settings.degree) + vc.OVERRIDE_SPECS))
+        res = vc.compare_baseline_methods(sg, [vc.parse_spec(x) for x in specs], [label])
         out = []
         for sp_, r in zip(specs, res):
             out.append(dict(spec=sp_, chi2=float(r["per_channel"][0]), rel_pct=float(r["rel_pct"]), pred=r["pred"][:, 0], obs=r["obs"][:, 0]))
@@ -21583,7 +21693,7 @@ class BaselineView(W.QWidget):
             self.set_fit(lab, best or "auto")
 
     def revert_all(self):
-        self.win.s.set_baseline(overrides={})
+        self.win.s.set_baseline(overrides={}, skip_overrides={})
         self.refresh()
         self.win.refresh_baseline_ui()
 
@@ -21598,7 +21708,7 @@ class BaselineView(W.QWidget):
         if lab is None or lab not in self.seg.labels:
             return
         bl = self.win.s.baseline
-        seg = self.seg
+        seg = bl.seg_of(lab)
         c = seg.labels.index(lab)
         t0 = float(seg.t[0])
         y = seg.cps[:, c]
