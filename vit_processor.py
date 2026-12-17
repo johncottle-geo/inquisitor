@@ -973,7 +973,9 @@ def scan_source(source):
                 continue
         info = LineInfo(m, meta, cols, hdr)
         text = f"{info.line_name} {info.image_name}"
-        if STD_PATTERN.search(text):
+        if looks_like_background(info):
+            info.role = "baseline"
+        elif STD_PATTERN.search(text):
             info.role, info.rm = "standard", info.image_name.strip()
         infos.append(info)
     return infos
@@ -991,6 +993,7 @@ def common_labels(infos):
 # with the laser off. Each is reduced to one mean per channel, a smooth curve is put through those means against time, and the curve is taken
 # off every sample cycle. Counts are not clipped at zero, so a channel at the detection limit keeps a mean near zero instead of a positive bias.
 BASELINE_METHODS = [
+    ("auto", "Best fit for each isotope (cross-validated)"),
     ("mean", "Constant (mean of all background)"),
     ("linear", "Straight line in time"),
     ("poly", "Polynomial (set the degree)"),
@@ -1006,13 +1009,14 @@ BASELINE_LABEL = dict(BASELINE_METHODS)
 @dataclass
 class BaselineSettings:
     enabled: bool = False
-    method: str = "lowess"
+    method: str = "auto"         # "auto" picks the best fit per isotope by cross-validation, or one method for every isotope
     smooth: float = 0.8          # 0 = stiff, 1 = follows every background (smooth and lowess only)
     auto: bool = False           # smoothing spline: let generalised cross-validation pick the stiffness
     degree: int = 3              # polynomial degree
     skip_s: float = 1.25         # seconds dropped at the start of every background stretch (washout of the line before it)
     reject: bool = True          # drop cycles whose total signal is far above the stretch's median (a spike, a late tail)
     grid_s: float = 0.5          # spacing of the precomputed curve, seconds (widened for very long runs)
+    overrides: dict = field(default_factory=dict)      # isotope label -> spec string, for isotopes whose fit the user set by hand
 
     def to_dict(self):
         return asdict(self)
@@ -1023,6 +1027,7 @@ class BaselineSettings:
         for k, v in (d or {}).items():
             if k in s.__dict__:
                 setattr(s, k, type(s.__dict__[k])(v) if not isinstance(s.__dict__[k], bool) else bool(v))
+        s.overrides = {str(k): str(v) for k, v in dict(s.overrides or {}).items()}
         return s
 
     def signature(self):
@@ -1034,12 +1039,51 @@ class BaselineSettings:
         return (round(float(self.skip_s), 3), bool(self.reject))
 
     def fit_key(self):
-        return (self.method, int(self.degree), round(float(self.smooth), 4), bool(self.auto), round(float(self.grid_s), 3))
+        return (self.method, int(self.degree), round(float(self.smooth), 4), bool(self.auto), round(float(self.grid_s), 3),
+                tuple(sorted((str(k), str(v)) for k, v in (self.overrides or {}).items())))
+
+
+def looks_like_background(info):
+    """A line the instrument wrote for the gas blank: image or line name 'Background'."""
+    return (str(info.image_name).strip().lower() == "background" or str(info.line_name).strip().lower().startswith("background"))
 
 
 def is_background_line(info):
-    """A line the instrument wrote for the gas blank: image or line name 'Background'."""
-    return (str(info.image_name).strip().lower() == "background" or str(info.line_name).strip().lower().startswith("background"))
+    """A line used as baseline: role 'baseline' (set automatically from the name, or by hand in Import and group)."""
+    return info.role == "baseline"
+
+
+# fits tried for each isotope by the automatic choice, simplest first (the first one within 3 percent of the best score wins)
+AUTO_SPECS = ["mean", "linear", "poly:3", "lowess:0.4", "lowess:0.7", "lowess:0.9", "lowess:0.97", "smooth:0.7"]
+OVERRIDE_SPECS = ["mean", "linear", "poly:2", "poly:3", "poly:4", "interp", "pchip", "cubic", "smooth:0.5", "smooth:1", "smooth:auto",
+                  "lowess:0.3", "lowess:0.5", "lowess:0.7", "lowess:0.9"]
+
+
+def parse_spec(spec):
+    """'lowess:0.7' -> dict(method, degree, smooth, auto) for fit_baseline_curve."""
+    name, _, arg = str(spec).partition(":")
+    d = dict(method=name, degree=3, smooth=0.5, auto=False)
+    if name == "poly" and arg:
+        d["degree"] = int(float(arg))
+    elif name in ("lowess", "smooth") and arg:
+        if arg == "auto":
+            d["auto"] = True
+        else:
+            d["smooth"] = float(arg)
+    return d
+
+
+def spec_text(spec):
+    """Short readable name of a spec string."""
+    name, _, arg = str(spec).partition(":")
+    base = {"mean": "constant", "linear": "line", "poly": "polynomial", "interp": "piecewise linear", "pchip": "PCHIP", "cubic": "cubic spline",
+            "smooth": "smoothing spline", "lowess": "LOWESS"}.get(name, name)
+    return f"{base} {arg}".strip()
+
+
+def spec_family(spec):
+    name = str(spec).partition(":")[0]
+    return {"mean": "constant", "linear": "linear", "poly": "polynomial"}.get(name, "flexible")
 
 
 @dataclass
@@ -1100,7 +1144,7 @@ def _segment_of_line(source, info, labels, skip_s, reject):
 
 def baseline_segments(source, infos, labels, skip_s=0.75, reject=True):
     """Reduce every Background line of the source. Threaded like the map build."""
-    bg = [i for i in infos if is_background_line(i)]
+    bg = [i for i in infos if is_background_line(i) and i.use]
     out = list(_pmap(lambda inf: _segment_of_line(source, inf, labels, skip_s, reject), bg))
     rows = [r for r in out if r is not None]
     if not rows:
@@ -1227,7 +1271,8 @@ def compare_baseline_methods(seg, specs, channels, folds=8):
         var = (p + 0.5) / (seg.dt * seg.n[:, None])
         chi = np.nanmean((Y - pred) ** 2 / var, axis=0)
         rel = np.nanmedian(np.abs(Y - pred) / np.maximum(np.abs(Y), 1.0), axis=0)
-        res.append(dict(spec=dict(sp), chi2=float(np.nanmedian(chi)), rel_pct=float(100 * np.nanmedian(rel)), per_channel=chi))
+        res.append(dict(spec=dict(sp), chi2=float(np.nanmedian(chi)), rel_pct=float(100 * np.nanmedian(rel)), per_channel=chi,
+                        channels=[seg.labels[i] for i in ci]))
     return res
 
 
@@ -1238,6 +1283,28 @@ def pick_cv_channels(seg, k=16):
     order = [i for i in order if m[i] > 0.5] or list(order)
     pick = np.unique(np.linspace(0, len(order) - 1, min(k, len(order))).round().astype(int))
     return [seg.labels[order[i]] for i in pick]
+
+
+def auto_choose(seg, channels, tol=0.03):
+    """The best fit for each channel by blocked cross-validation over the Background stretches. The simplest fit whose score is within tol of the
+    best wins, so a channel that is only noise keeps a constant. Returns (choice {label: spec string}, score {label: chi2 of that fit})."""
+    names = [c for c in channels if c in seg.labels]
+    if not names or len(seg.t) < 8:
+        return {}, {}
+    res = compare_baseline_methods(seg, [parse_spec(sp) for sp in AUTO_SPECS], names)
+    if not res:
+        return {}, {}
+    chi = np.array([r["per_channel"] for r in res])
+    choice, score = {}, {}
+    for j, l in enumerate(res[0]["channels"]):
+        col = chi[:, j]
+        if not np.isfinite(col).any():
+            choice[l], score[l] = "mean", float("nan")
+            continue
+        best = np.nanmin(col)
+        k = int(next(i for i, v in enumerate(col) if np.isfinite(v) and v <= best * (1.0 + tol) + 1e-12))
+        choice[l], score[l] = AUTO_SPECS[k], float(col[k])
+    return choice, score
 
 
 class BaselineModel:
@@ -1254,6 +1321,55 @@ class BaselineModel:
         self._lock = threading.RLock()
         self.note = ""
         self.no_bg = False              # set once the file is known to have no Background lines
+        self.channels = None            # the isotopes the map will keep (the automatic choice is made for these); None means all
+        self._auto = None               # (seg_key, channels, choice, score)
+
+    def set_channels(self, labels):
+        labels = tuple(labels) if labels else None
+        if labels != self.channels:
+            self.channels = labels
+            self._auto = None
+            self._curve = None
+
+    def invalidate(self):
+        with self._lock:
+            self._seg.clear()
+            self._curve = None
+            self._auto = None
+            self.no_bg = False
+
+    def auto(self):
+        """(choice, score) of the automatic per-isotope fit, computed once per set of Background stretches and channels."""
+        with self._lock:
+            seg = self.segments()
+            key = (self.settings.seg_key(), self.channels)
+            if self._auto is None or self._auto[0] != key:
+                chans = list(self.channels) if self.channels else list(seg.labels)
+                ch, sc = auto_choose(seg, chans) if seg.ok else ({}, {})
+                self._auto = (key, ch, sc)
+            return self._auto[1], self._auto[2]
+
+    def specs(self):
+        """{label: spec string} that the fit will use: the automatic choice or the one chosen method, then the hand-set overrides."""
+        st = self.settings
+        out = {}
+        if st.method == "auto":
+            ch, _sc = self.auto()
+            out.update(ch)
+            default = "lowess:0.8"
+        else:
+            default = st.method + (f":{st.degree}" if st.method == "poly" else f":{st.smooth:g}" if st.method == "lowess" else
+                                    (":auto" if st.auto else f":{st.smooth:g}") if st.method == "smooth" else "")
+        for l in self.labels:
+            out.setdefault(l, default)
+        for l, sp in (st.overrides or {}).items():
+            if l in out and sp and sp != "auto":
+                out[l] = sp
+        if st.method != "auto":
+            for l in list(out):
+                if l not in (st.overrides or {}):
+                    out[l] = default
+        return out
 
     # ---- wiring
     def bind(self, source, infos, labels):
@@ -1261,6 +1377,7 @@ class BaselineModel:
             self.source, self.infos, self.labels = source, infos, list(labels)
             self._seg.clear()
             self._curve = None
+            self._auto = None
             self.note = ""
             self.no_bg = False
 
@@ -1285,17 +1402,26 @@ class BaselineModel:
                 self.note = "No Background lines in this file: the baseline step does nothing."
                 self.no_bg = True
                 return None
-            key = (self.settings.fit_key(), self.settings.seg_key())
+            key = (self.settings.fit_key(), self.settings.seg_key(), self.channels)
             if self._curve is not None and self._curve[0] == key:
                 return self._curve[1], self._curve[2]
             lo, hi = float(seg.t[0]), float(seg.t[-1])
             step = max(float(self.settings.grid_s), (hi - lo) / 40000.0, 1e-3)
             tg = np.arange(lo, hi + step, step)
             st = self.settings
-            cur = fit_baseline_curve(st.method, seg.t, seg.n, seg.cps, tg, st.degree, st.smooth, st.auto)
+            spec = self.specs()
+            groups = {}
+            for j, l in enumerate(seg.labels):
+                groups.setdefault(spec.get(l, "lowess:0.8"), []).append(j)
+            cur = np.zeros((len(tg), len(seg.labels)))
+            for sp, idx in groups.items():
+                d = parse_spec(sp)
+                cur[:, idx] = fit_baseline_curve(d["method"], seg.t, seg.n, seg.cps[:, idx], tg, d["degree"], d["smooth"], d["auto"])
             cur = np.clip(cur, 0.0, None).astype(np.float32)
             self._curve = (key, tg, cur)
-            self.note = f"{len(seg.t)} background stretches ({int(seg.n.sum()):,} cycles kept) from {seg.n_lines} lines, {BASELINE_LABEL.get(st.method, st.method)}."
+            kinds = collections.Counter(spec_text(spec[l]) for l in (self.channels or seg.labels) if l in spec)
+            how = (", ".join(f"{n} x {k}" for k, n in kinds.most_common(4)) if st.method == "auto" else BASELINE_LABEL.get(st.method, st.method))
+            self.note = f"{len(seg.t)} background stretches ({int(seg.n.sum()):,} cycles kept) from {seg.n_lines} lines. Fit: {how}."
             return tg, cur
 
     def at(self, times):
@@ -1798,6 +1924,11 @@ class Session:
         self.interf = InterfModel()
         self.baseline = BaselineModel()      # gas-blank baseline from the Background lines (off until switched on)
 
+    def baseline_lines_changed(self):
+        """A line was given or taken away the Baseline role: the Background stretches have to be read again."""
+        self.baseline.invalidate()
+        self.set_baseline()
+
     def set_baseline(self, **kw):
         """Change the baseline settings. The curve is refitted when it is next needed, and the map is marked out of date if the numbers changed."""
         st = self.baseline.settings
@@ -1839,9 +1970,7 @@ class Session:
         (use = False, with a note). The user can turn any of them back on."""
         for i in self.infos:
             i.use, i.note = True, ""
-            if i.role == "sample" and is_background_line(i):         # gas-blank lines are not map lines (and must not win the 'largest image' count)
-                i.use, i.note = False, "background"
-        samples = [i for i in self.infos if i.role == "sample" and i.use]
+        samples = [i for i in self.infos if i.role == "sample"]
         if not samples:
             return
         groups = {}
@@ -14307,7 +14436,8 @@ class MaskRule(W.QWidget):
 _REE = "139La 140Ce 141Pr 146Nd 147Sm 153Eu 157Gd 159Tb 163Dy 165Ho 166Er 169Tm 172Yb 175Lu".split()
 CHANNEL_PRESETS = {
     "Typical minerals": ("23Na 24Mg 27Al 28Si 29Si 31P 39K 43Ca 44Ca 45Sc 47Ti 49Ti 51V 52Cr 55Mn 56Fe 57Fe 85Rb 88Sr 89Y "
-                         "90Zr 91Zr 93Nb 137Ba 133Cs 177Hf 178Hf 181Ta 199Hg 200Hg 201Hg 202Hg 203Tl 205Tl 204Pb 206Pb 207Pb 208Pb 232Th 235U 238U").split() + _REE,
+                         "90Zr 91Zr 93Nb 137Ba 133Cs 177Hf 178Hf 181Ta 199Hg 200Hg 201Hg 202Hg 203Tl 205Tl 204Pb 206Pb 207Pb 208Pb 232Th 235U 238U "
+                         "34S 59Co 60Ni 63Cu 66Zn 69Ga 75As 95Mo 118Sn 121Sb").split() + _REE,
     "U-Th-Pb geochronology": "29Si 31P 43Ca 49Ti 89Y 90Zr 140Ce 177Hf 199Hg 200Hg 201Hg 202Hg 203Tl 205Tl 204Pb 206Pb 207Pb 208Pb 232Th 235U 238U".split(),
     "REE + HFSE": ["89Y", "90Zr", "93Nb", "177Hf", "181Ta", "232Th", "238U", "47Ti"] + _REE,
     "Major elements": "23Na 24Mg 27Al 28Si 31P 34S 39K 43Ca 47Ti 55Mn 56Fe".split(),
@@ -20759,139 +20889,190 @@ def qa_age_tables(lines, summ):
     return block(summ, False), block(lines, True)
 
 
-class BaselineDialog(W.QDialog):
-    """Compare baseline fits on the Background stretches: the curves over the means of one channel, and a cross-validation table."""
+class BaselineView(W.QWidget):
+    """The baseline fits, shown in the main window in place of the map: one row per kept isotope with the fit it uses (chosen automatically by
+    cross-validation, or set by hand), and the Background means of the selected isotope with its fitted curve."""
+    FAMILY = {"constant": (170, 170, 170), "linear": (120, 190, 255), "polynomial": (160, 140, 255), "flexible": (255, 170, 90)}
 
     def __init__(self, win):
-        super().__init__(win)
+        super().__init__()
         self.win = win
-        self.setWindowTitle("Baseline fits")
-        self.resize(1100, 720)
-        bl = win.s.baseline
-        self.seg = bl.segments()
+        self._busy = False
         v = W.QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
         r = W.QHBoxLayout()
-        r.addWidget(W.QLabel("Channel"))
-        self.chan = W.QComboBox()
-        self.chan.addItems(self.seg.labels)
-        pick = vc.pick_cv_channels(self.seg, 1)
-        for want in ("44Ca", "28Si", "238U"):
-            if want in self.seg.labels:
-                self.chan.setCurrentText(want)
-                break
-        self.chan.currentTextChanged.connect(lambda _t: self.plot())
-        r.addWidget(self.chan)
-        r.addWidget(W.QLabel("Flexibility"))
-        self.flex = W.QDoubleSpinBox()
-        self.flex.setRange(0.0, 1.0)
-        self.flex.setSingleStep(0.1)
-        self.flex.setValue(win.s.baseline.settings.smooth)
-        self.flex.setToolTip("0 is stiff, 1 follows every background stretch. Used by the smoothing spline and the local linear fit")
-        r.addWidget(self.flex)
-        r.addWidget(W.QLabel("Polynomial degree"))
-        self.deg = W.QSpinBox()
-        self.deg.setRange(2, 8)
-        self.deg.setValue(win.s.baseline.settings.degree)
-        r.addWidget(self.deg)
-        b = W.QPushButton("Update plot")
-        b.clicked.connect(self.plot)
-        r.addWidget(b)
-        bc = W.QPushButton("Cross-validate")
-        bc.setToolTip("Leave out every eighth background stretch in turn, fit the rest, and see how well each method predicts the stretches left out")
-        bc.clicked.connect(self.cv)
-        r.addWidget(bc)
+        self.title = W.QLabel("<b>Baseline fits</b>")
+        r.addWidget(self.title)
         r.addStretch(1)
+        self.cands = W.QCheckBox("show the candidate fits")
+        self.cands.setToolTip("Draw every fit the automatic choice tried for the selected isotope, faintly")
+        self.cands.toggled.connect(lambda _c: self.plot())
+        r.addWidget(self.cands)
+        self.logy = W.QCheckBox("log y")
+        self.logy.toggled.connect(lambda _c: self.plot())
+        r.addWidget(self.logy)
+        b = W.QPushButton("Refit all isotopes")
+        b.setToolTip("Run the cross-validation again for every ticked isotope")
+        b.clicked.connect(self.refit)
+        r.addWidget(b)
+        bb = W.QPushButton("Back to map")
+        bb.clicked.connect(lambda: win.show_baseline_view(False))
+        r.addWidget(bb)
         v.addLayout(r)
         sp = W.QSplitter(Qt.Orientation.Horizontal)
-        self.methods = W.QListWidget()
-        for m, lab in vc.BASELINE_METHODS:
-            it = W.QListWidgetItem(lab)
-            it.setData(Qt.ItemDataRole.UserRole, m)
-            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            it.setCheckState(CHECKED if m in ("mean", "linear", "smooth", "lowess") else UNCHECKED)
-            self.methods.addItem(it)
-        self.methods.itemChanged.connect(lambda _i: self.plot())
-        sp.addWidget(self.methods)
+        self.table = W.QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["Isotope", "Background cps", "Fit", "Score"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(W.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(W.QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setToolTip("The fit for each isotope. Leave it on the first entry to use the automatic choice, or pick another fit to override it. "
+                              "Score is the cross-validation miss in units of counting noise (1 is the best any fit could do)")
+        self.table.itemSelectionChanged.connect(self.plot)
+        sp.addWidget(self.table)
+        right = W.QWidget()
+        rv = W.QVBoxLayout(right)
+        rv.setContentsMargins(0, 0, 0, 0)
         self.plt = pg.PlotWidget()
         self.plt.showGrid(x=True, y=True, alpha=0.2)
         self.plt.addLegend()
-        sp.addWidget(self.plt)
-        sp.setSizes([260, 840])
-        v.addWidget(sp, 3)
-        self.table = W.QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["Method", "chi2 per stretch", "Median error %", "Use"])
-        self.table.horizontalHeader().setStretchLastSection(True)
-        self.table.setToolTip("chi2 is the squared miss of the prediction in units of counting noise, so 1 would be as good as the counting statistics allow. "
-                              "Gas-blank drift beyond counting noise raises it for every method, so read it as a ranking")
-        v.addWidget(self.table, 2)
+        rv.addWidget(self.plt, 1)
         self.info = W.QLabel("")
-        v.addWidget(self.info)
-        self.plot()
+        self.info.setWordWrap(True)
+        rv.addWidget(self.info)
+        sp.addWidget(right)
+        sp.setSizes([420, 700])
+        v.addWidget(sp, 1)
+        self.seg = None
 
-    def _specs(self):
-        out = []
-        for i in range(self.methods.count()):
-            it = self.methods.item(i)
-            if it.checkState() == CHECKED:
-                out.append(dict(method=it.data(Qt.ItemDataRole.UserRole), degree=self.deg.value(), smooth=self.flex.value(),
-                                auto=bool(self.win.s.baseline.settings.auto)))
-        return out
+    # -- data
+    def kept(self):
+        bl = self.win.s.baseline
+        want = self.win.chan_list.checked()
+        return [l for l in want if l in (bl.labels or [])]
 
-    def plot(self):
-        seg = self.seg
-        self.plt.clear()
-        if self.plt.plotItem.legend is not None:
-            self.plt.plotItem.legend.clear()
-        if not seg.ok or self.chan.currentText() not in seg.labels:
-            return
-        c = seg.labels.index(self.chan.currentText())
-        t0 = float(seg.t[0])
-        x = (seg.t - t0) / 60.0
-        self.plt.plot(x, seg.cps[:, c], pen=None, symbol="o", symbolSize=4, symbolBrush=(150, 150, 150, 160), name="background means")
-        tg = np.linspace(seg.t[0], seg.t[-1], 1200)
-        cols = [(255, 120, 80), (90, 190, 255), (120, 220, 120), (240, 200, 70), (200, 130, 255), (255, 120, 200), (120, 220, 220), (255, 255, 255)]
-        for k, sp in enumerate(self._specs()):
-            try:
-                y = vc.fit_baseline_curve(sp["method"], seg.t, seg.n, seg.cps[:, [c]], tg, sp["degree"], sp["smooth"], sp["auto"])[:, 0]
-            except Exception as e:
-                self.info.setText(f"{sp['method']}: {e}")
-                continue
-            self.plt.plot((tg - t0) / 60.0, y, pen=pg.mkPen(cols[k % len(cols)], width=2), name=sp["method"])
-        self.plt.setLabel("bottom", "minutes into the run")
-        self.plt.setLabel("left", f"{self.chan.currentText()} cps")
-        self.info.setText(f"{len(seg.t)} background stretches from {seg.n_lines} lines, {int(seg.n.sum()):,} cycles kept, {seg.n_dropped:,} cycles skipped (washout or spikes).")
-
-    def cv(self):
-        specs = self._specs()
-        if not specs:
+    def refresh(self):
+        """Read the Background stretches and rebuild the table for the isotopes that are ticked."""
+        w = self.win
+        bl = w.s.baseline
+        if w.s.source is None or not w.s.infos:
+            self.info.setText("Open a .vit file first.")
             return
         W.QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            res = vc.compare_baseline_methods(self.seg, specs, vc.pick_cv_channels(self.seg, 16))
+            bl.set_channels(self.kept())
+            self.seg = bl.segments()
+            if not self.seg.ok:
+                self.table.setRowCount(0)
+                self.plt.clear()
+                self.info.setText("No lines have the Baseline role. Give the Background group the role Baseline in Import and group.")
+                return
+            spec = bl.specs()
+            _ch, score = bl.auto() if bl.settings.method == "auto" else ({}, {})
         finally:
             W.QApplication.restoreOverrideCursor()
-        if not res:
-            self.info.setText("Too few background stretches to cross-validate")
-            return
-        res.sort(key=lambda r: r["chi2"])
-        self.table.setRowCount(len(res))
-        for i, r in enumerate(res):
-            m = r["spec"]["method"]
-            self.table.setItem(i, 0, W.QTableWidgetItem(vc.BASELINE_LABEL[m]))
-            self.table.setItem(i, 1, W.QTableWidgetItem(f"{r['chi2']:.2f}"))
-            self.table.setItem(i, 2, W.QTableWidgetItem(f"{r['rel_pct']:.1f}"))
-            b = W.QPushButton("Use this")
-            b.clicked.connect(lambda _c=False, sp=r["spec"]: self.use(sp))
-            self.table.setCellWidget(i, 3, b)
-        self.table.resizeColumnsToContents()
+        st = bl.settings
+        names = self.kept()
+        keep_sel = self.current()
+        self._busy = True
+        try:
+            t = self.table
+            t.setRowCount(len(names))
+            lab = self.seg.labels
+            for r, l in enumerate(names):
+                c = lab.index(l)
+                it = W.QTableWidgetItem(l)
+                it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                col = self.FAMILY[vc.spec_family(spec[l])]
+                it.setBackground(QtGui.QColor(*col, 70))
+                t.setItem(r, 0, it)
+                it = W.QTableWidgetItem(f"{float(np.median(self.seg.cps[:, c])):,.1f}")
+                it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                t.setItem(r, 1, it)
+                cb = W.QComboBox()
+                auto_txt = (f"auto: {vc.spec_text(spec[l])}" if st.method == "auto" else f"all: {vc.spec_text(spec[l])}")
+                cb.addItem(auto_txt, "auto")
+                for sp_ in vc.OVERRIDE_SPECS:
+                    cb.addItem(vc.spec_text(sp_), sp_)
+                ov = (st.overrides or {}).get(l)
+                cb.setCurrentIndex(0 if not ov else max(cb.findData(ov), 0))
+                cb.currentIndexChanged.connect(lambda _i, lab_=l, box=cb: self.set_fit(lab_, box.currentData()))
+                t.setCellWidget(r, 2, cb)
+                sc = score.get(l)
+                it = W.QTableWidgetItem("" if sc is None or not np.isfinite(sc) else f"{sc:.3g}")
+                it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                t.setItem(r, 3, it)
+            t.resizeColumnsToContents()
+            if names:
+                row = names.index(keep_sel) if keep_sel in names else self.pick_default(names)
+                t.selectRow(row)
+        finally:
+            self._busy = False
+        self.plot()
 
-    def use(self, sp):
-        w = self.win
-        w.bl_chk.setChecked(True)
-        w.bl_method.setCurrentIndex([m for m, _l in vc.BASELINE_METHODS].index(sp["method"]))
-        w.bl_flex.setValue(sp["smooth"])
-        w.bl_deg.setValue(sp["degree"])
-        w.baseline_changed()
+    def pick_default(self, names):
+        for want in ("44Ca", "238U", "28Si"):
+            if want in names:
+                return names.index(want)
+        return 0
+
+    def current(self):
+        r = self.table.currentRow()
+        it = self.table.item(r, 0) if r >= 0 else None
+        return it.text() if it is not None else None
+
+    def set_fit(self, label, spec):
+        if self._busy:
+            return
+        bl = self.win.s.baseline
+        ov = dict(bl.settings.overrides or {})
+        if spec in (None, "auto"):
+            ov.pop(label, None)
+        else:
+            ov[label] = spec
+        self.win.s.set_baseline(overrides=ov)
+        self.refresh()
+        self.win.refresh_baseline_ui()
+
+    def refit(self):
+        bl = self.win.s.baseline
+        bl._auto = None
+        bl._curve = None
+        self.refresh()
+
+    # -- plot
+    def plot(self):
+        if self._busy or self.seg is None or not self.seg.ok:
+            return
+        lab = self.current()
+        self.plt.clear()
+        if self.plt.plotItem.legend is not None:
+            self.plt.plotItem.legend.clear()
+        if lab is None or lab not in self.seg.labels:
+            return
+        bl = self.win.s.baseline
+        seg = self.seg
+        c = seg.labels.index(lab)
+        t0 = float(seg.t[0])
+        y = seg.cps[:, c]
+        self.plt.plot((seg.t - t0) / 60.0, y, pen=None, symbol="o", symbolSize=4, symbolBrush=(150, 150, 150, 160), name="background means")
+        tg = np.linspace(seg.t[0], seg.t[-1], 1500)
+        spec = bl.specs()[lab]
+        if self.cands.isChecked():
+            for k, sp_ in enumerate(vc.AUTO_SPECS):
+                d = vc.parse_spec(sp_)
+                try:
+                    yy = vc.fit_baseline_curve(d["method"], seg.t, seg.n, seg.cps[:, [c]], tg, d["degree"], d["smooth"], d["auto"])[:, 0]
+                except Exception:
+                    continue
+                self.plt.plot((tg - t0) / 60.0, yy, pen=pg.mkPen((200, 200, 200, 70), width=1), name=vc.spec_text(sp_))
+        d = vc.parse_spec(spec)
+        yy = vc.fit_baseline_curve(d["method"], seg.t, seg.n, seg.cps[:, [c]], tg, d["degree"], d["smooth"], d["auto"])[:, 0]
+        self.plt.plot((tg - t0) / 60.0, yy, pen=pg.mkPen(self.FAMILY[vc.spec_family(spec)], width=3), name=f"fit: {vc.spec_text(spec)}")
+        self.plt.setLogMode(x=False, y=self.logy.isChecked())
+        self.plt.setLabel("bottom", "minutes into the run")
+        self.plt.setLabel("left", f"{lab} cps")
+        self.info.setText(f"{lab}: {vc.spec_text(spec)}. {len(seg.t)} background stretches from {seg.n_lines} lines, {int(seg.n.sum()):,} cycles kept, "
+                          f"{seg.n_dropped:,} cycles skipped (washout or spikes).")
 
 
 class QADialog(W.QDialog):
@@ -24401,7 +24582,7 @@ class InterfPanel(W.QWidget):
 def std_layout(sess):
     """The standards by reference material: {rm: dict(lines, maps)}. A standard counts as a map when it sits in its own laser image
     (the image holds nothing but lines of that material) and the image has at least four lines."""
-    lines = [i for i in sess.infos if i.use]
+    lines = [i for i in sess.infos if i.use and i.role != "baseline"]
     by_image = {}
     for i in lines:
         by_image.setdefault((i.image_name or "").strip(), []).append(i)
@@ -24434,7 +24615,7 @@ def _paint_plots(gw):
 def std_groups(sess):
     """The standards laid out for plotting: one group per laser image that holds only one material (a map) and one group per material for its
     remaining lines. Each group is dict(rm, kind 'map' or 'lines', title, lines [StdLine in image order])."""
-    infos = [i for i in sess.infos if i.use]
+    infos = [i for i in sess.infos if i.use and i.role != "baseline"]
     by_image = {}
     for i in infos:
         by_image.setdefault((i.image_name or "").strip(), []).append(i)
@@ -25526,9 +25707,11 @@ class MainWindow(W.QMainWindow):
         self.lines.setMinimumHeight(160)
         gv.addWidget(self.lines)
         r = W.QHBoxLayout()
-        b_std, b_smp = W.QPushButton("Set standard"), W.QPushButton("Set sample")
+        b_std, b_smp, b_bas = W.QPushButton("Set standard"), W.QPushButton("Set sample"), W.QPushButton("Set baseline")
         r.addWidget(b_std)
         r.addWidget(b_smp)
+        r.addWidget(b_bas)
+        b_bas.clicked.connect(lambda: self.set_role("baseline"))
         gv.addLayout(r)
         b_std.clicked.connect(lambda: self.set_role("standard"))
         b_smp.clicked.connect(lambda: self.set_role("sample"))
@@ -25575,8 +25758,6 @@ class MainWindow(W.QMainWindow):
         v.addLayout(hr)
         v.addWidget(fill_body)
 
-        v.addWidget(self._baseline_widget())
-
         v.addWidget(W.QLabel("Channels to keep"))
         r = W.QHBoxLayout()
         r.addWidget(W.QLabel("Preset"))
@@ -25593,9 +25774,11 @@ class MainWindow(W.QMainWindow):
         b_padd.clicked.connect(lambda: self.apply_preset(True))
         self.chan_list = CheckList(element_box=True)
         self.chan_list.changed.connect(self.update_chan_count)
+        self.chan_list.changed.connect(self._chan_changed_for_baseline)
         v.addWidget(self.chan_list, 4)
         self.chan_count = W.QLabel("")
         v.addWidget(self.chan_count)
+        v.addWidget(self._baseline_widget())
         self.build_btn = W.QPushButton("Build map")
         self.build_btn.setObjectName("primary")
         self.build_btn.clicked.connect(self.build_map)
@@ -25650,9 +25833,11 @@ class MainWindow(W.QMainWindow):
         f.addRow("Degree", self.bl_deg)
         f.addRow("Skip at start", self.bl_skip)
         f.addRow("", self.bl_rej)
-        b = W.QPushButton("Compare fits...")
-        b.clicked.connect(self.baseline_compare)
-        f.addRow("", b)
+        self.bl_show = W.QPushButton("Show fits in the main window")
+        self.bl_show.setCheckable(True)
+        self.bl_show.setToolTip("Replace the map by the baseline fits: the fit chosen for each ticked isotope, with the Background means")
+        self.bl_show.toggled.connect(self.show_baseline_view)
+        f.addRow("", self.bl_show)
         self.bl_lbl = W.QLabel("")
         self.bl_lbl.setWordWrap(True)
         f.addRow(self.bl_lbl)
@@ -25673,6 +25858,8 @@ class MainWindow(W.QMainWindow):
         self.s.set_baseline(enabled=self.bl_chk.isChecked(), method=meth, smooth=float(self.bl_flex.value()), auto=self.bl_auto.isChecked(),
                             degree=int(self.bl_deg.value()), skip_s=float(self.bl_skip.value()), reject=self.bl_rej.isChecked())
         self.refresh_baseline_ui()
+        if self.centre_stack.currentWidget() is self.bl_view:
+            self.bl_view.refresh()
 
     def refresh_baseline_ui(self):
         """Show the baseline state: how many Background lines there are, and whether the map has to be rebuilt."""
@@ -25702,6 +25889,7 @@ class MainWindow(W.QMainWindow):
         bl = self.s.baseline
         if not bl.active():
             return
+        bl.set_channels(self.chan_list.checked())
         W.QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             bl.curve()
@@ -25709,17 +25897,25 @@ class MainWindow(W.QMainWindow):
             W.QApplication.restoreOverrideCursor()
         self.bl_lbl.setText(bl.note)
 
-    def baseline_compare(self):
-        if self.s.source is None or not self.s.infos:
-            raise ValueError("Open a .vit file first")
-        W.QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            seg = self.s.baseline.segments()
-        finally:
-            W.QApplication.restoreOverrideCursor()
-        if not seg.ok:
-            raise ValueError("This file has no Background lines")
-        BaselineDialog(self).exec()
+    @safe
+    def show_baseline_view(self, on=True):
+        """Show the baseline fits in place of the map (on) or go back to the map."""
+        on = bool(on)
+        if on:
+            if self.s.source is None or not self.s.infos:
+                self.bl_show.blockSignals(True)
+                self.bl_show.setChecked(False)
+                self.bl_show.blockSignals(False)
+                raise ValueError("Open a .vit file first")
+            self.centre_stack.setCurrentWidget(self.bl_view)
+            self.bl_view.refresh()
+        else:
+            self.centre_stack.setCurrentWidget(self.vsplit)
+        if self.bl_show.isChecked() != on:
+            self.bl_show.blockSignals(True)
+            self.bl_show.setChecked(on)
+            self.bl_show.blockSignals(False)
+        self.bl_show.setText("Back to the map" if on else "Show fits in the main window")
 
     def _fill_widget(self):
         """Replace null (fill gaps): the controls, built once for the Import tab."""
@@ -25815,6 +26011,7 @@ class MainWindow(W.QMainWindow):
         bar.addWidget(self.cand_lbl)
         v.addLayout(bar)
         self.view = MapView()
+        self.centre_stack = W.QStackedWidget()
         self.vsplit = W.QSplitter(QtCore.Qt.Orientation.Vertical)
         self.vsplit.addWidget(self.view)
         self.plot_host = W.QStackedWidget()
@@ -25822,7 +26019,10 @@ class MainWindow(W.QMainWindow):
         self.plot_host.setVisible(False)
         self.vsplit.setChildrenCollapsible(True)
         self.vsplit.setHandleWidth(7)
-        v.addWidget(self.vsplit, 1)
+        self.centre_stack.addWidget(self.vsplit)
+        self.bl_view = BaselineView(self)
+        self.centre_stack.addWidget(self.bl_view)
+        v.addWidget(self.centre_stack, 1)
         self.view.hovered.connect(self.on_hover)
         self.view.vb.shapeFinished.connect(self.on_shape)
         self.view.win.key_hook = self.rev_key
@@ -26114,6 +26314,8 @@ class MainWindow(W.QMainWindow):
                 self.tabs.setCurrentIndex(i)
 
     def on_tab_changed(self, _i=0):
+        if hasattr(self, "bl_view") and self.centre_stack.currentWidget() is self.bl_view and self.tab_name() != "Import && group":
+            self.show_baseline_view(False)
         sp = self.disp_layer.spec()
         if (self.tabs.tabText(self.tabs.currentIndex()) == "Minerals" and self.min_match.isChecked() and sp
                 and not sp.startswith("mineral:") and self.disp_mode.currentIndex() == 0):
@@ -26714,7 +26916,8 @@ class MainWindow(W.QMainWindow):
                 st = CHECKED if i.use else UNCHECKED
                 if t.item(r, 0).checkState() != st:
                     t.item(r, 0).setCheckState(st)
-                col = QtGui.QColor(255, 224, 150, 90) if std else QtGui.QColor(0, 0, 0, 0)
+                col = QtGui.QColor(255, 224, 150, 90) if std else QtGui.QColor(150, 200, 255, 90) if i.role == "baseline" else QtGui.QColor(0, 0, 0, 0)
+                std = std or (2 if i.role == "baseline" else 0)
                 if self._row_std.get(r) != std:
                     for c in range(7):
                         t.item(r, c).setBackground(col)
@@ -26724,7 +26927,8 @@ class MainWindow(W.QMainWindow):
             t.setUpdatesEnabled(True)
         ns = sum(1 for i in self.s.infos if i.role == "standard" and i.use)
         nm = sum(1 for i in self.s.infos if i.role == "sample" and i.use)
-        self.line_count.setText(f"{nm} sample lines, {ns} standard lines")
+        nb = sum(1 for i in self.s.infos if i.role == "baseline" and i.use)
+        self.line_count.setText(f"{nm} sample lines, {ns} standard lines" + (f", {nb} baseline lines" if nb else ""))
         self.refresh_groups()
         if hasattr(self, "imp_rm"):
             cur = self.imp_rm.currentText()
@@ -26750,6 +26954,8 @@ class MainWindow(W.QMainWindow):
         def rank(k):
             # the groups the app could not place come first, so nothing needs scrolling: standards without a known RM, then samples,
             # then standards whose RM was found. The order is fixed when a file is opened and does not move while roles are chosen.
+            if k[0] == "baseline":
+                return 3
             if k[0] != "standard":
                 return 1
             return 2 if members[k][0].rm in known else 0
@@ -26777,7 +26983,7 @@ class MainWindow(W.QMainWindow):
             it.setFlags(ro)
             t.setItem(r, 1, it)
             cb = W.QComboBox()
-            cb.addItems(["Sample", "Standard", "Ignore"])
+            cb.addItems(["Sample", "Standard", "Baseline", "Ignore"])
             cb.setCurrentText("Ignore" if nuse == 0 else k[0].capitalize())
             cb.currentTextChanged.connect(lambda txt, key=k: self.group_use_as(key, txt))
             t.setCellWidget(r, 2, cb)
@@ -26792,7 +26998,8 @@ class MainWindow(W.QMainWindow):
                 rc.setToolTip("Known reference material for this group. Set the reference material folder in Preferences to fill this list.")
                 rc.activated.connect(lambda _ix, key=k, box=rc: self.group_set_rm(key, box.currentText()))
                 t.setCellWidget(r, 3, rc)
-            col = QtGui.QColor(255, 224, 150, 90) if k[0] == "standard" else (QtGui.QColor(190, 190, 190, 90) if nuse == 0 else QtGui.QColor(0, 0, 0, 0))
+            col = (QtGui.QColor(255, 224, 150, 90) if k[0] == "standard" else QtGui.QColor(150, 200, 255, 90) if k[0] == "baseline" and nuse
+                   else (QtGui.QColor(190, 190, 190, 90) if nuse == 0 else QtGui.QColor(0, 0, 0, 0)))
             for c in (0, 1, 3):
                 t.item(r, c).setBackground(col)
         t.blockSignals(False)
@@ -26808,10 +27015,13 @@ class MainWindow(W.QMainWindow):
             elif text == "Standard":
                 i.role, i.use, i.note, i.manual = "standard", True, "", False
                 i.rm = i.rm or i.image_name.strip()
+            elif text == "Baseline":
+                i.role, i.rm, i.use, i.note, i.manual = "baseline", "", True, "", True
             else:
                 i.use = False
         if text == "Standard":
             self.s.link_rms()
+        self.s.baseline_lines_changed()
         if ms:
             new = self._group_of(ms[0])
             self._group_order = [new if k == key else k for k in self._group_order]
@@ -26857,8 +27067,11 @@ class MainWindow(W.QMainWindow):
             i.manual = True
             if role == "standard" and not i.rm:
                 i.rm = i.image_name.strip()
-            if role == "sample":
+            if role in ("sample", "baseline"):
                 i.rm = ""
+            if role == "baseline":
+                i.use = True
+        self.s.baseline_lines_changed()
         self.paint_roles()
         self.refresh_rm_ui()
 
@@ -26887,6 +27100,10 @@ class MainWindow(W.QMainWindow):
         self._resort = True
         self.populate_lines()
         self.refresh_rm_ui()
+
+    def _chan_changed_for_baseline(self):
+        if hasattr(self, "bl_view") and self.centre_stack.currentWidget() is self.bl_view:
+            QtCore.QTimer.singleShot(0, self.bl_view.refresh)
 
     def update_chan_count(self):
         n = len(self.chan_list.checked())
@@ -26940,6 +27157,8 @@ class MainWindow(W.QMainWindow):
 
     def after_build(self, plan, stay=False):
         s, g = self.s, self.s.map.geom
+        if hasattr(self, "bl_view") and self.centre_stack.currentWidget() is self.bl_view:
+            self.show_baseline_view(False)
         self.auto_fill()
         self.cand = self.preview = self.cluster_labels = None
         self.outlines = []
