@@ -17732,6 +17732,17 @@ class GalleryView(W.QWidget):
             c.toggled.connect(lambda _=False: self.render() if self._tiles else None)
         b = W.QPushButton("Render (max 50)")
         left.addWidget(b)
+        self.g_res = W.QComboBox()
+        self.g_res.addItems(["1x (as shown)", "2x", "3x"])
+        self.g_res.setCurrentIndex(1)
+        self.g_res.setToolTip("Size of the exported picture compared with what is on screen")
+        b_exp = W.QPushButton("Export gallery...")
+        b_exp.setToolTip("Save the gallery as a PNG, exactly as arranged here")
+        b_exp.clicked.connect(self.export)
+        r = W.QHBoxLayout()
+        r.addWidget(b_exp, 1)
+        r.addWidget(self.g_res)
+        left.addLayout(r)
         lay.addLayout(left, 0)
         self.host = _TileHost(self._layout_tiles)
         lay.addWidget(self.host, 1)
@@ -17743,6 +17754,34 @@ class GalleryView(W.QWidget):
         self._regrid.timeout.connect(self._maybe_regrid)
         b.clicked.connect(self.render)
         self.pick.elem_edit.returnPressed.connect(self.render)
+
+    @safe
+    def export(self):
+        """Save the gallery as a PNG. The area is made 1, 2 or 3 times its on-screen size for the picture, the maps are laid out again to fill it, then it is put back."""
+        if not self._tiles:
+            raise ValueError("Render the gallery first")
+        p, _ = W.QFileDialog.getSaveFileName(self, "Export gallery", "gallery.png", "PNG (*.png);;JPEG (*.jpg)")
+        if not p:
+            return
+        k = self.g_res.currentIndex() + 1
+        w0, h0 = self.host.width(), self.host.height()
+        W.QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self.host.setFixedSize(w0 * k, h0 * k)
+            for _ in range(3):
+                W.QApplication.processEvents()
+            self._layout_tiles()
+            W.QApplication.processEvents()
+            pm = self.host.grab()
+        finally:
+            self.host.setMinimumSize(0, 0)
+            self.host.setMaximumSize(_QMAX, _QMAX)
+            W.QApplication.restoreOverrideCursor()
+            W.QApplication.processEvents()
+            self._layout_tiles()
+        if not pm.save(p):
+            raise ValueError(f"Could not write {p}")
+        self.main.statusBar().showMessage(f"Gallery saved to {p} ({pm.width()} x {pm.height()} px)")
 
     def refresh_names(self):
         """The layer list as it is now (layers come and go), keeping the ticks that still exist."""
