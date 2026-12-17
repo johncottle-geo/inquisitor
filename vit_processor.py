@@ -14665,7 +14665,7 @@ class CheckList(W.QWidget):
         b_all, b_none = W.QPushButton("All"), W.QPushButton("None")
         self.b_all, self.b_none = b_all, b_none
         for b in (b_all, b_none):
-            b.setMaximumWidth(48)
+            b.setFixedWidth(b.sizeHint().width())
         top.addWidget(self.filter, 1)
         top.addWidget(b_all)
         top.addWidget(b_none)
@@ -17793,9 +17793,6 @@ class GalleryView(W.QWidget):
             raise ValueError(f"Could not write {p}")
         self.main.statusBar().showMessage(f"Gallery saved to {p} ({pm.width()} x {pm.height()} px)")
 
-    def _data_rect(self, full):
-        return self.main.data_rect(full)
-
     def refresh_names(self):
         """The layer list as it is now (layers come and go), keeping the ticks that still exist."""
         keep = [x for x in self.pick.checked() if x in set(self.main.s.layer_names())]
@@ -17868,7 +17865,8 @@ class GalleryView(W.QWidget):
             return
         n = len(specs)
         full = QtCore.QRectF(m.view.rect)
-        rect = self._data_rect(full)         # the part of the map that holds data: a skewed scan does not fill its bounding box
+        arrays = {sp: display_values(m.s.get_layer(sp), m.scale_box.currentText()) for sp in specs}
+        rect = m.data_rect(full, list(arrays.values()))     # the part of the map that holds values: a skewed scan does not fill its bounding box
         self._rect = rect
         self._cols = self._best_cols(n)
         lut = get_lut(m.cmap_box.currentText(), m.rev_chk.isChecked())
@@ -17893,7 +17891,7 @@ class GalleryView(W.QWidget):
             p.hideAxis("left")
             p.hideButtons()
             p.layout.setContentsMargins(0, 0, 0, 0)
-            a = display_values(m.s.get_layer(sp), m.scale_box.currentText())
+            a = arrays[sp]
             lo, hi = auto_levels(a, m.p_lo.value(), m.p_hi.value())
             it = pg.ImageItem()
             it.setImage(to_rgba(a, lut, lo, hi), autoLevels=False)
@@ -28046,7 +28044,7 @@ class MainWindow(W.QMainWindow):
         self.view.set_outlines([])
         self.view.set_geometry(g)
         self.view.vb.invertY(self.invert_chk.isChecked())
-        self.view.data_rect = self.data_rect(self.view.rect)
+        self.view.data_rect = self.data_rect(self.view.rect)       # refined below once a layer is chosen
         self.refresh_layer_lists()
         self.dstack.prune(s.layer_names())
         first = next((l for l in ("28Si", "29Si", "90Zr", "44Ca") if l in s.labels), s.labels[0])
@@ -28063,6 +28061,10 @@ class MainWindow(W.QMainWindow):
         self.refresh_display()
         if not stay:
             self.tabs.setCurrentIndex(1)
+        try:
+            self.view.data_rect = self.data_rect(self.view.rect, [s.get_layer(first)])
+        except Exception:
+            pass
         self.view.fit()
         self.thr_tool.load_layer()
         self.build_presets()
@@ -28071,13 +28073,23 @@ class MainWindow(W.QMainWindow):
             msg += ". " + s.rebuild_note
         self.statusBar().showMessage(msg)
 
-    def data_rect(self, full):
-        """The rectangle (map units) around the measured pixels inside the scan rectangle `full`. Falls back to `full`."""
+    def data_rect(self, full, arrays=None):
+        """The rectangle (map units) around the pixels that hold values, inside the scan rectangle `full`. Pixels count when the map measured them
+        and, if arrays (layers) are given, when any of them is finite there. A few stray pixels far from the rest are ignored. Falls back to `full`."""
         try:
-            valid = np.asarray(self.s.map.valid, bool)
-            ny, nx = valid.shape
-            rows, cols = np.where(valid)
-            if not rows.size:
+            ok = np.asarray(self.s.map.valid, bool).copy()
+            if arrays:
+                fin = np.zeros_like(ok)
+                for a in arrays:
+                    a = np.asarray(a)
+                    if a.shape == ok.shape:
+                        fin |= np.isfinite(a)
+                ok &= fin
+            ny, nx = ok.shape
+            colc, rowc = ok.sum(axis=0), ok.sum(axis=1)
+            cols = np.where(colc >= max(2, 0.005 * ny))[0]
+            rows = np.where(rowc >= max(2, 0.005 * nx))[0]
+            if not rows.size or not cols.size:
                 return full
             i0, i1, j0, j1 = rows.min(), rows.max() + 1, cols.min(), cols.max() + 1
             return QtCore.QRectF(full.left() + full.width() * j0 / nx, full.top() + full.height() * i0 / ny,
