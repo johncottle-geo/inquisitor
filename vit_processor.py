@@ -27593,6 +27593,9 @@ class MainWindow(W.QMainWindow):
         self.update_chan_count()
         self.populate_lines()
         self.refresh_rm_ui()
+        has_bg = any(vc.is_background_line(i) and i.use for i in self.s.infos)
+        self.s.set_baseline(enabled=has_bg)               # a file with Background lines is baseline-subtracted unless the switch is turned off
+        self.refresh_baseline_ui()
         self.view.set_image("base", None)
         self.refresh_phases()
         raw_note = ""
@@ -27601,7 +27604,7 @@ class MainWindow(W.QMainWindow):
             if self.s.source.notes:
                 W.QMessageBox.information(self, "Raw Vitesse files", "\n".join(self.s.source.notes[:12]))
         self.statusBar().showMessage(f"{len(infos)} line files{raw_note}, {len(labels)} channels, opened in {time.perf_counter() - t0:.1f} s. "
-                                     "Check roles, pick channels, press Build map")
+                                     "Check roles, pick channels, press Build map" + (f". {sum(vc.is_background_line(i) for i in self.s.infos)} Background lines found: the baseline will be subtracted" if has_bg else ""))
 
     @safe
     def apply_preset(self, add=False, name=None):
