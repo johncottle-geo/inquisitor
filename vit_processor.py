@@ -5522,6 +5522,7 @@ def identify_minerals(sess, candidates, min_px=6, floor=1.0, progress=None, max_
                     sc = float(silhouette_score(sub, lab_s))
                     if sc > best_s + 0.02:
                         best_k, best_s = k, sc
+            best_k = max(best_k, min(len(matrix), 8))
             say("Naming the groups", 75)
             fit = Z if len(Z) <= 200000 else Z[rng.choice(len(Z), 200000, replace=False)]
             km = KMeans(best_k, n_init=5, random_state=0).fit(fit)
