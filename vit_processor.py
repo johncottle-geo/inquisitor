@@ -29124,8 +29124,8 @@ class MainWindow(W.QMainWindow):
 
     # ------------------------------------------------------------------ separate grains (Minerals tab step 3 and the tool dialog)
     def _separate_group(self):
-        g = W.QGroupBox("3. Separate and check grains")
-        v = W.QVBoxLayout(g)
+        g = Fold("3. Separate and check grains", False)         # closed until needed; it opens by itself when grains are separated or edited
+        v = g.vbox
         b = W.QPushButton("Separate grains")
         b.setStyleSheet("font-weight: bold;")
         b.setToolTip("Cut touching crystals apart and list the doubtful grains. Works on the current result (saved under the step 2 name) or, when there is none, on the mineral you just saved or selected in step 4")
@@ -29293,6 +29293,7 @@ class MainWindow(W.QMainWindow):
         self.sep_body.setEnabled(True)
         self._peek = None
         self.grains_table_fill()
+        self.sep_group.head.setChecked(True)
         self.min_scroll.ensureWidgetVisible(self.sep_group, 0, 30)
 
     def sep_close(self):
