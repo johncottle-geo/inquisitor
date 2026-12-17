@@ -1006,11 +1006,11 @@ BASELINE_LABEL = dict(BASELINE_METHODS)
 @dataclass
 class BaselineSettings:
     enabled: bool = False
-    method: str = "smooth"
-    smooth: float = 0.5          # 0 = stiff, 1 = follows every background (smooth and lowess only)
+    method: str = "lowess"
+    smooth: float = 0.8          # 0 = stiff, 1 = follows every background (smooth and lowess only)
     auto: bool = False           # smoothing spline: let generalised cross-validation pick the stiffness
     degree: int = 3              # polynomial degree
-    skip_s: float = 0.75         # seconds dropped at the start of every background stretch (washout of the line before it)
+    skip_s: float = 1.25         # seconds dropped at the start of every background stretch (washout of the line before it)
     reject: bool = True          # drop cycles whose total signal is far above the stretch's median (a spike, a late tail)
     grid_s: float = 0.5          # spacing of the precomputed curve, seconds (widened for very long runs)
 
@@ -1805,7 +1805,7 @@ class Session:
             if k in st.__dict__:
                 setattr(st, k, v)
         if st.method not in BASELINE_LABEL:
-            st.method = "smooth"
+            st.method = "lowess"
         self.interf.baseline_sig = (st.signature() + ("|nobg" if self.baseline.no_bg else "")) if st.enabled else ""
         self.baseline._curve = None
 
@@ -20808,7 +20808,7 @@ class BaselineDialog(W.QDialog):
             it = W.QListWidgetItem(lab)
             it.setData(Qt.ItemDataRole.UserRole, m)
             it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            it.setCheckState(CHECKED if m in ("mean", "linear", "pchip", "smooth", "lowess") else UNCHECKED)
+            it.setCheckState(CHECKED if m in ("mean", "linear", "smooth", "lowess") else UNCHECKED)
             self.methods.addItem(it)
         self.methods.itemChanged.connect(lambda _i: self.plot())
         sp.addWidget(self.methods)
