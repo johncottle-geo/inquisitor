@@ -14692,6 +14692,17 @@ class ChannelTree(CheckList):
     """The channel list as a tree in mass order: an element with several isotopes is one row that opens to its isotopes, and its summed channel
     (Sm_total) sits beside it. Elements with one isotope, and anything that is not an isotope, are plain rows. Same methods as CheckList."""
     _TOTAL = re.compile(r"^([A-Z][a-z]?)_total(_nomb)?$")
+    _Z = {e: i for i, e in enumerate(
+        "H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr Mn Fe Co Ni Cu Zn Ga Ge As Se Br Kr Rb Sr Y Zr Nb Mo Tc Ru Rh Pd Ag Cd In Sn Sb Te I Xe "
+        "Cs Ba La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu Hf Ta W Re Os Ir Pt Au Hg Tl Pb Bi Po At Rn Fr Ra Ac Th Pa U Np Pu Am Cm".split(), 1)}
+
+    _Z["U"] = 93.5   # 237Np is lighter than 238U, so U follows Np
+
+    @staticmethod
+    def shown(label):
+        """23Na is shown as Na23, other labels as they are"""
+        m = re.match(r"^(\d+)([A-Z][a-z]?)(#\d+)?$", str(label))
+        return f"{m.group(2)}{m.group(1)}{m.group(3) or ''}" if m else str(label)
 
     def __init__(self):
         super().__init__(element_box=True)
@@ -14749,12 +14760,12 @@ class ChannelTree(CheckList):
 
         def leaf(parent, label, shown=None):
             it = W.QTreeWidgetItem(parent) if parent is not None else W.QTreeWidgetItem(self.list)
-            it.setText(0, shown or label)
+            it.setText(0, shown or self.shown(label))
             it.setData(0, Qt.ItemDataRole.UserRole, label)
             it.setFlags(flags)
             it.setCheckState(0, CHECKED if label in want else UNCHECKED)
             return it
-        for el in sorted(order, key=lambda e: (order[e], e)):
+        for el in sorted(order, key=lambda e: (self._Z.get(e, 999), order[e], e)):
             v = sorted(iso.get(el, []))
             if len(v) == 1:
                 leaf(None, v[0][1])
@@ -14801,14 +14812,14 @@ class ChannelTree(CheckList):
                 vis = 0
                 for j in range(top.childCount()):
                     c = top.child(j)
-                    hide = bool(t) and t not in c.text(0).lower()
+                    hide = bool(t) and t not in c.text(0).lower() and t not in str(c.data(0, Qt.ItemDataRole.UserRole)).lower()
                     c.setHidden(hide)
                     vis += 0 if hide else 1
                 top.setHidden(bool(t) and vis == 0)
                 if t and vis:
                     top.setExpanded(True)
             else:
-                top.setHidden(bool(t) and t not in top.text(0).lower())
+                top.setHidden(bool(t) and t not in top.text(0).lower() and t not in str(top.data(0, Qt.ItemDataRole.UserRole)).lower())
 
     def _set_leaf(self, it, state):
         if it.checkState(0) != state:
