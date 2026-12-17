@@ -17888,6 +17888,9 @@ class GalleryView(W.QWidget):
         full = QtCore.QRectF(m.view.rect)
         arrays = {sp: display_values(m.s.get_layer(sp), m.scale_box.currentText()) for sp in specs}
         rect = m.data_rect(full, list(arrays.values()))     # the part of the map that holds values: a skewed scan does not fill its bounding box
+        vis = m.display_vis()                                  # "Show only within" and the mask on the Display tab apply to every tile (the frame stays the same)
+        if vis is not None:
+            arrays = {sp: np.where(vis, a, np.nan).astype(np.float32) for sp, a in arrays.items()}
         self._rect = rect
         self._cols = self._best_cols(n)
         lut = get_lut(m.cmap_box.currentText(), m.rev_chk.isChecked())
