@@ -2828,8 +2828,8 @@ class Session:
         (FC1 as zircon, monazite ...) the material type most of the other standards have decides. Lines whose role the user set by hand are left alone."""
         pend = []
         for info in self.infos:
-            if getattr(info, "manual", False):
-                continue
+            if getattr(info, "manual", False) or info.role == "baseline":
+                continue                                  # baseline lines never get a reference material
             if info.role == "standard" and info.rm in self.rm_table:
                 continue
             sc = self._rm_scores(info)
