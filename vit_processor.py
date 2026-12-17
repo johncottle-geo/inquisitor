@@ -14769,9 +14769,6 @@ class FillView(W.QWidget):
         self.sw = Switch(True)
         r.addWidget(self.sw)
         r.addStretch(1)
-        bb = W.QPushButton("Back to map")
-        bb.clicked.connect(lambda: win.show_fill_view(False))
-        r.addWidget(bb)
         v.addLayout(r)
         note = W.QLabel("Gaps (null pixels) are filled from the pixels around them. With the switch on, the gaps are filled automatically after every map "
                         "build, in all layers. Use the buttons to fill or undo by hand.")
@@ -21537,9 +21534,6 @@ class BaselineView(W.QWidget):
         b.setToolTip("Run the cross-validation again for every ticked isotope")
         b.clicked.connect(self.refit)
         r.addWidget(b)
-        bb = W.QPushButton("Back to map")
-        bb.clicked.connect(lambda: win.show_baseline_view(False))
-        r.addWidget(bb)
         v.addLayout(r)
         self.note = W.QLabel("")
         self.note.setWordWrap(True)
@@ -26924,7 +26918,13 @@ class MainWindow(W.QMainWindow):
         elif page is self.vsplit and cur is not self.vsplit and not getattr(self, "_panel_was_hidden", False):
             self.panel_btn.setChecked(False)
         self.centre_stack.setCurrentWidget(page)
-        self.gallery_close.setVisible(page is getattr(self, "gallery_view", None))
+        names = {id(getattr(self, "bl_view", None)): "baseline", id(getattr(self, "fill_view", None)): "replace null",
+                 id(getattr(self, "gallery_view", None)): "gallery"}
+        on_page = page is not self.vsplit
+        self.page_close.setVisible(on_page)
+        self.panel_btn.setVisible(not on_page)             # the panel is hidden while a page is open, so there is nothing to show or hide
+        if on_page:
+            self.page_close.setText(f"\u2715  Close {names.get(id(page), 'page')}")
         for arrow, pg_ in ((self.bl_arrow, getattr(self, "bl_view", None)), (self.fill_arrow, getattr(self, "fill_view", None))):
             want = page is pg_
             if arrow.isChecked() != want:
@@ -27033,12 +27033,13 @@ class MainWindow(W.QMainWindow):
         self.panel_btn.setToolTip("Hide the tabs on the right so the map fills the window (F4). Drag the divider to resize them instead")
         self.panel_btn.toggled.connect(self.toggle_panel)
         bar.addWidget(self.panel_btn)
-        self.gallery_close = W.QToolButton()
-        self.gallery_close.setText("Close gallery")
-        self.gallery_close.setToolTip("Close the gallery and go back to the map")
-        self.gallery_close.clicked.connect(lambda: self._centre_to(self.vsplit))
-        self.gallery_close.setVisible(False)
-        bar.addWidget(self.gallery_close)
+        self.page_close = W.QToolButton()                    # the one way out of Baseline, Replace null and Gallery: same place, same look
+        self.page_close.setText("\u2715  Close")
+        self.page_close.setToolTip("Close this page and go back to the map")
+        self.page_close.setStyleSheet("QToolButton { font-weight: bold; padding: 3px 10px; }")
+        self.page_close.clicked.connect(lambda: self._centre_to(self.vsplit))
+        self.page_close.setVisible(False)
+        bar.addWidget(self.page_close)
         bar.addStretch(1)
         self.cand_lbl = W.QLabel("selection: 0 px")
         bar.addWidget(self.cand_lbl)
