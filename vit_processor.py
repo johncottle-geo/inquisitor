@@ -13959,11 +13959,11 @@ CHECKED, UNCHECKED = Qt.CheckState.Checked, Qt.CheckState.Unchecked
 
 # -- colour themes: the LAXative palette (light by default), one orange accent shared by both ---------
 THEMES = {
-    "printshop": {                       # the LAXative printed-form look: warm paper, hard black rules, square corners, red accent
+    "printshop": {                       # the LAXative printed-form look: white paper, hard black rules, square corners, red accent
         "label": "Print shop", "style": "printshop",
-        "bg": "#F4F2EC", "panel": "#E6E2D8", "input": "#FFFFFF", "border": "#111111",
-        "ink": "#111111", "muted": "#5E5B52", "accent": "#C21F2B", "hover": "#A81822",
-        "on_accent": "#FFFFFF", "view": "#D9D5C9", "disabled": "#9A968B", "rule": "#CFCABD",
+        "bg": "#FFFFFF", "panel": "#EDEDED", "input": "#FFFFFF", "border": "#111111",
+        "ink": "#111111", "muted": "#5E5E5E", "accent": "#C21F2B", "hover": "#A81822",
+        "on_accent": "#FFFFFF", "view": "#E4E4E4", "disabled": "#9A9A9A", "rule": "#D0D0D0",
     },
     "dark": {
         "bg": "#141413", "panel": "#1D1D1B", "input": "#262624", "border": "#3A3936",
