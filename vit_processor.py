@@ -5866,6 +5866,12 @@ CHONDRITE_CI = {"La": 0.237, "Ce": 0.613, "Pr": 0.0928, "Nd": 0.457, "Sm": 0.148
                 "Tb": 0.0361, "Dy": 0.246, "Ho": 0.0546, "Er": 0.160, "Tm": 0.0247, "Yb": 0.161, "Lu": 0.0246}
 CHONDRITE_REF = "CI chondrite, McDonough and Sun (1995)"
 REE_ORDER = list(CHONDRITE_CI)
+PREFERRED_ISOTOPE = {"Li": 7, "Be": 9, "B": 11, "Na": 23, "Mg": 24, "Al": 27, "Si": 28, "P": 31, "S": 34, "K": 39, "Ca": 44, "Sc": 45, "Ti": 47, "V": 51,
+                     "Cr": 52, "Mn": 55, "Fe": 56, "Co": 59, "Ni": 60, "Cu": 63, "Zn": 66, "Ga": 69, "Ge": 72, "As": 75, "Se": 82, "Rb": 85, "Sr": 88,
+                     "Y": 89, "Zr": 90, "Nb": 93, "Mo": 95, "Ag": 107, "Cd": 111, "In": 115, "Sn": 118, "Sb": 121, "Te": 125, "Cs": 133, "Ba": 137,
+                     "La": 139, "Ce": 140, "Pr": 141, "Nd": 146, "Sm": 147, "Eu": 153, "Gd": 157, "Tb": 159, "Dy": 163, "Ho": 165, "Er": 166,
+                     "Tm": 169, "Yb": 172, "Lu": 175, "Hf": 178, "Ta": 181, "W": 182, "Re": 187, "Os": 189, "Ir": 193, "Pt": 195, "Au": 197,
+                     "Hg": 202, "Tl": 205, "Pb": 208, "Bi": 209, "Th": 232, "U": 238}   # the isotope usually read for each element in LA-ICP-MS
 _REE_PREF = {"La": "139", "Ce": "140", "Pr": "141", "Nd": "146", "Sm": "147", "Eu": "153", "Gd": "157",
              "Tb": "159", "Dy": "163", "Ho": "165", "Er": "166", "Tm": "169", "Yb": "172", "Lu": "175"}
 
@@ -14701,9 +14707,12 @@ class ChannelTree(CheckList):
 
     @staticmethod
     def shown(label):
-        """23Na is shown as Na23, other labels as they are"""
+        """23Na is shown as Na23, with a * after the isotope usually read for its element. Other labels as they are"""
         m = re.match(r"^(\d+)([A-Z][a-z]?)(#\d+)?$", str(label))
-        return f"{m.group(2)}{m.group(1)}{m.group(3) or ''}" if m else str(label)
+        if not m:
+            return str(label)
+        star = " *" if vc.PREFERRED_ISOTOPE.get(m.group(2)) == int(m.group(1)) and not m.group(3) else ""
+        return f"{m.group(2)}{m.group(1)}{m.group(3) or ''}{star}"
 
     def __init__(self):
         super().__init__(element_box=True)
@@ -21266,7 +21275,7 @@ class BaselineView(W.QWidget):
         self.table.setSelectionBehavior(W.QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(W.QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setToolTip("Step 1 sets the skip at the start of each Background stretch, step 2 the fit, separately for each isotope. In both drop-downs "
-                              "a * marks the preferred value, chosen by cross-validation, and picking another value overrides it. "
+                              "the first entry of each fit list is the automatic choice, and picking another value overrides it. "
                               "Score is the cross-validation miss in units of counting noise (1 is the best any fit could do, lower is better)")
         self.table.itemSelectionChanged.connect(self._row_changed)
         sp.addWidget(self.table)
@@ -21524,7 +21533,7 @@ class BaselineView(W.QWidget):
                 sk_pref = pref_skip.get(l)
                 kb = W.QComboBox()
                 for x in vc.SKIP_ALL:
-                    kb.addItem(("* " if sk_pref is not None and abs(x - sk_pref) < 1e-6 else "") + f"{x:g} s", x)
+                    kb.addItem(f"{x:g} s", x)
                 if sk_use not in vc.SKIP_ALL:
                     kb.addItem(f"{sk_use:g} s", sk_use)
                 kb.setCurrentIndex(max(kb.findData(sk_use), 0))
@@ -21532,9 +21541,9 @@ class BaselineView(W.QWidget):
                 t.setCellWidget(r, 2, kb)
                 cb = W.QComboBox()
                 best = bl.auto()[0].get(l)
-                cb.addItem(f"* optimised: {vc.spec_text(best)}" if best and st.method == "auto" else f"all: {vc.spec_text(spec[l])}", "auto")
+                cb.addItem(f"optimised: {vc.spec_text(best)}" if best and st.method == "auto" else f"all: {vc.spec_text(spec[l])}", "auto")
                 for sp_ in vc.OVERRIDE_SPECS:
-                    cb.addItem(("* " if sp_ == best else "") + vc.spec_text(sp_), sp_)
+                    cb.addItem(vc.spec_text(sp_), sp_)
                 ov = (st.overrides or {}).get(l)
                 cb.setCurrentIndex(0 if not ov else max(cb.findData(ov), 0))
                 cb.currentIndexChanged.connect(lambda _i, lab_=l, box=cb: self.set_fit(lab_, box.currentData()))
