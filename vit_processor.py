@@ -1111,7 +1111,9 @@ class BaselineSegments:
         return len(self.t) > 0
 
 
-def _segment_of_line(source, info, labels, skip_s, reject):
+def _segments_of_line(source, info, labels, skips, reject):
+    """One Background line reduced once for several values of the skip at the start: a list of (time, cycles, mean cps per label, cycles dropped,
+    cycle time) or None, one per skip."""
     ti, xi, yi, chan, labs = column_roles(info.columns)
     use = sorted({ti, *chan})
     arr = source.read_array(info, use)
@@ -1119,51 +1121,64 @@ def _segment_of_line(source, info, labels, skip_s, reject):
     unit = time_unit_s(info.columns[ti])
     t = np.asarray(arr[:, k[ti]], float) * unit
     ok = np.isfinite(t)
-    if not ok.any():
-        return None
     t0 = info.time_s
-    if not np.isfinite(t0):
-        return None                    # no group timestamp: the stretch cannot be placed in time
-    keep = ok & (t - t[ok].min() >= skip_s)
-    dropped = int(ok.sum() - keep.sum())
+    if not ok.any() or not np.isfinite(t0):               # no group timestamp: the stretch cannot be placed in time
+        return [None] * len(skips)
     cols = np.column_stack([arr[:, k[c]] for c in chan]).astype(np.float64)
-    if reject and keep.sum() >= 8:
-        tic = np.nansum(cols, axis=1)
-        med = np.median(tic[keep])
-        mad = 1.4826 * np.median(np.abs(tic[keep] - med))
-        lim = med + max(4.0 * mad, 0.25 * abs(med))
-        k2 = keep & (tic <= lim)
-        dropped += int(keep.sum() - k2.sum())
-        keep = k2
-    if keep.sum() < 1:
-        return None
-    tm = float(t0 + t[keep].mean())
-    ck = np.where(np.isfinite(cols[keep]), cols[keep], 0.0)
-    mean = ck.sum(axis=0) / len(ck)                       # ratio of sums, not the median (zero-inflated counts)
-    if len(ck) >= 12:                                     # tail guard: a channel still falling in the first half (washout of the line before) uses the second half only
-        h = len(ck) // 2
-        m1, m2 = ck[:h].mean(axis=0), ck[h:].mean(axis=0)
-        z = (m1 - m2) / np.sqrt((m1 + m2 + 1.0) / h)
-        mean = np.where(z > 3.0, m2, mean)
+    tic = np.nansum(cols, axis=1)
     idx = {l: i for i, l in enumerate(labs)}
-    row = np.array([mean[idx[l]] if l in idx else np.nan for l in labels], float)
+    pick = [idx.get(l) for l in labels]
     dt = float(np.median(np.diff(np.sort(t[ok])))) if ok.sum() > 1 else float("nan")
-    return tm, int(keep.sum()), row, dropped, dt
+    rel = t - t[ok].min()
+    out = []
+    for skip_s in skips:
+        keep = ok & (rel >= skip_s)
+        dropped = int(ok.sum() - keep.sum())
+        if reject and keep.sum() >= 8:
+            med = np.median(tic[keep])
+            mad = 1.4826 * np.median(np.abs(tic[keep] - med))
+            lim = med + max(4.0 * mad, 0.25 * abs(med))
+            k2 = keep & (tic <= lim)
+            dropped += int(keep.sum() - k2.sum())
+            keep = k2
+        if keep.sum() < 1:
+            out.append(None)
+            continue
+        tm = float(t0 + t[keep].mean())
+        ck = np.where(np.isfinite(cols[keep]), cols[keep], 0.0)
+        mean = ck.sum(axis=0) / len(ck)                   # ratio of sums, not the median (zero-inflated counts)
+        if len(ck) >= 12:                                 # tail guard: a channel still falling in the first half (washout of the line before) uses the second half only
+            h = len(ck) // 2
+            m1, m2 = ck[:h].mean(axis=0), ck[h:].mean(axis=0)
+            z = (m1 - m2) / np.sqrt((m1 + m2 + 1.0) / h)
+            mean = np.where(z > 3.0, m2, mean)
+        row = np.array([mean[p] if p is not None else np.nan for p in pick], float)
+        out.append((tm, int(keep.sum()), row, dropped, dt))
+    return out
+
+
+def baseline_segments_multi(source, infos, labels, skips, reject=True):
+    """{skip: BaselineSegments} for several skips, reading every Background line once. Threaded like the map build."""
+    skips = [round(float(x), 3) for x in skips]
+    bg = [i for i in infos if is_background_line(i) and i.use]
+    per = list(_pmap(lambda inf: _segments_of_line(source, inf, labels, skips, reject), bg))
+    res = {}
+    for j, sk in enumerate(skips):
+        rows = [p[j] for p in per if p[j] is not None]
+        if not rows:
+            res[sk] = BaselineSegments(list(labels), np.zeros(0), np.zeros(0, int), np.zeros((0, len(labels))), len(bg), 0)
+            continue
+        order = np.argsort([r[0] for r in rows])
+        dts = [r[4] for r in rows if np.isfinite(r[4]) and r[4] > 0]
+        res[sk] = BaselineSegments(list(labels), np.array([rows[i][0] for i in order]), np.array([rows[i][1] for i in order]),
+                                   np.vstack([rows[i][2] for i in order]), len(bg), int(sum(r[3] for r in rows)),
+                                   float(np.median(dts)) if dts else 0.01)
+    return res
 
 
 def baseline_segments(source, infos, labels, skip_s=0.75, reject=True):
-    """Reduce every Background line of the source. Threaded like the map build."""
-    bg = [i for i in infos if is_background_line(i) and i.use]
-    out = list(_pmap(lambda inf: _segment_of_line(source, inf, labels, skip_s, reject), bg))
-    rows = [r for r in out if r is not None]
-    if not rows:
-        return BaselineSegments(list(labels), np.zeros(0), np.zeros(0, int), np.zeros((0, len(labels))), len(bg), 0)
-    order = np.argsort([r[0] for r in rows])
-    t = np.array([rows[i][0] for i in order])
-    n = np.array([rows[i][1] for i in order])
-    cps = np.vstack([rows[i][2] for i in order])
-    dts = [r[4] for r in rows if np.isfinite(r[4]) and r[4] > 0]
-    return BaselineSegments(list(labels), t, n, cps, len(bg), int(sum(r[3] for r in rows)), float(np.median(dts)) if dts else 0.01)
+    """Reduce every Background line of the source."""
+    return baseline_segments_multi(source, infos, labels, [skip_s], reject)[round(float(skip_s), 3)]
 
 
 def _norm_x(t, lo, hi):
@@ -1294,13 +1309,19 @@ def pick_cv_channels(seg, k=16):
     return [seg.labels[order[i]] for i in pick]
 
 
-def auto_choose(seg, channels, tol=0.03):
+def auto_specs(degree=3):
+    """The fits the automatic choice tries (the polynomial at the degree set in the settings)."""
+    return [f"poly:{int(degree)}" if x.startswith("poly") else x for x in AUTO_SPECS]
+
+
+def auto_choose(seg, channels, tol=0.03, degree=3):
     """The best fit for each channel by blocked cross-validation over the Background stretches. The simplest fit whose score is within tol of the
     best wins, so a channel that is only noise keeps a constant. Returns (choice {label: spec string}, score {label: chi2 of that fit})."""
     names = [c for c in channels if c in seg.labels]
     if not names or len(seg.t) < 8:
         return {}, {}
-    res = compare_baseline_methods(seg, [parse_spec(sp) for sp in AUTO_SPECS], names)
+    specs = auto_specs(degree)
+    res = compare_baseline_methods(seg, [parse_spec(sp) for sp in specs], names)
     if not res:
         return {}, {}
     chi = np.array([r["per_channel"] for r in res])
@@ -1312,7 +1333,7 @@ def auto_choose(seg, channels, tol=0.03):
             continue
         best = np.nanmin(col)
         k = int(next(i for i, v in enumerate(col) if np.isfinite(v) and v <= best * (1.0 + tol) + 1e-12))
-        choice[l], score[l] = AUTO_SPECS[k], float(col[k])
+        choice[l], score[l] = specs[k], float(col[k])
     return choice, score
 
 
@@ -1351,10 +1372,10 @@ class BaselineModel:
         """(choice, score) of the automatic per-isotope fit, computed once per set of Background stretches and channels."""
         with self._lock:
             seg = self.segments()
-            key = (self.settings.seg_key(), self.channels)
+            key = (self.settings.seg_key(), self.channels, int(self.settings.degree))
             if self._auto is None or self._auto[0] != key:
                 chans = list(self.channels) if self.channels else list(seg.labels)
-                ch, sc = auto_choose(seg, chans) if seg.ok else ({}, {})
+                ch, sc = auto_choose(seg, chans, degree=self.settings.degree) if seg.ok else ({}, {})
                 self._auto = (key, ch, sc)
             return self._auto[1], self._auto[2]
 
@@ -1395,6 +1416,17 @@ class BaselineModel:
 
     def active(self):
         return bool(self.settings.enabled and self.source is not None)
+
+    def ensure_skips(self, skips):
+        """Reduce the Background lines for several skips in one pass over the file and keep them, so a sweep does not read the lines again."""
+        with self._lock:
+            reject = bool(self.settings.reject)
+            need = [round(float(x), 3) for x in skips if (round(float(x), 3), reject) not in self._seg]
+            if need:
+                got = baseline_segments_multi(self.source, self.infos or [], self.labels, need, reject)
+                for sk, sg in got.items():
+                    self._seg[(sk, reject)] = sg
+            return {round(float(x), 3): self._seg[(round(float(x), 3), reject)] for x in skips}
 
     def segments(self):
         with self._lock:
@@ -21111,6 +21143,34 @@ class BaselineView(W.QWidget):
         bb.clicked.connect(lambda: win.show_baseline_view(False))
         r.addWidget(bb)
         v.addLayout(r)
+        c = W.QHBoxLayout()
+        self.c_method = W.QComboBox()
+        for _m, lab in vc.BASELINE_METHODS:
+            self.c_method.addItem(lab)
+        self.c_flex = W.QDoubleSpinBox()
+        self.c_flex.setRange(0.0, 1.0)
+        self.c_flex.setSingleStep(0.1)
+        self.c_flex.setToolTip("0 is stiff, 1 follows every background stretch (smoothing spline and LOWESS, when one method is used for every isotope)")
+        self.c_deg = W.QSpinBox()
+        self.c_deg.setRange(1, 8)
+        self.c_deg.setToolTip("Polynomial degree: used by the polynomial fit and by the polynomial candidate of the automatic choice")
+        self.c_skip = W.QDoubleSpinBox()
+        self.c_skip.setRange(0.0, 10.0)
+        self.c_skip.setSingleStep(0.25)
+        self.c_skip.setSuffix(" s")
+        self.c_skip.setToolTip("Dropped from the start of every Background stretch, where the line before it is still washing out")
+        self.c_rej = W.QCheckBox("drop spikes")
+        self.c_rej.setToolTip("Drop cycles whose total signal is far above the stretch's median")
+        for lab, wdg in (("Fit", self.c_method), ("Flexibility", self.c_flex), ("Degree", self.c_deg), ("Skip at start", self.c_skip)):
+            c.addWidget(W.QLabel(lab))
+            c.addWidget(wdg)
+        c.addWidget(self.c_rej)
+        c.addStretch(1)
+        v.addLayout(c)
+        self.c_method.currentIndexChanged.connect(lambda _i: self._controls_changed())
+        for wdg in (self.c_flex, self.c_deg, self.c_skip):
+            wdg.valueChanged.connect(lambda _x: self._controls_changed())
+        self.c_rej.toggled.connect(lambda _x: self._controls_changed())
         sp = W.QSplitter(Qt.Orientation.Horizontal)
         self.table = W.QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(["Isotope", "Background cps", "Fit", "Score"])
@@ -21161,12 +21221,159 @@ class BaselineView(W.QWidget):
         self.info = W.QLabel("")
         self.info.setWordWrap(True)
         lv.addWidget(self.info)
-        right.addWidget(low)
-        right.setSizes([420, 260])
+        self.low_tabs = W.QTabWidget()
+        self.low_tabs.addTab(low, "Options")
+        self.low_tabs.addTab(self._tune_page(), "Tune skip, degree and flexibility")
+        right.addWidget(self.low_tabs)
+        right.setSizes([420, 300])
+        self.plt.setToolTip("Each grey point is one Background stretch: the first 'skip' seconds are dropped, cycles whose total signal is far above the "
+                            "stretch's median are dropped (drop spikes), and a channel still falling in the first half of the stretch is averaged over "
+                            "the second half only. Points ringed in red lie more than 3 sd from what the other stretches predict. No stretch is "
+                            "removed from the fit")
         sp.addWidget(right)
         sp.setSizes([420, 700])
         v.addWidget(sp, 1)
         self.seg = None
+
+    # -- controls and tuning
+    def _sync_controls(self):
+        st = self.win.s.baseline.settings
+        for wdg in (self.c_method, self.c_flex, self.c_deg, self.c_skip, self.c_rej):
+            wdg.blockSignals(True)
+        self.c_method.setCurrentIndex([m for m, _l in vc.BASELINE_METHODS].index(st.method))
+        self.c_flex.setValue(st.smooth)
+        self.c_deg.setValue(st.degree)
+        self.c_skip.setValue(st.skip_s)
+        self.c_rej.setChecked(st.reject)
+        for wdg in (self.c_method, self.c_flex, self.c_deg, self.c_skip, self.c_rej):
+            wdg.blockSignals(False)
+
+    def _controls_changed(self):
+        if self._busy:
+            return
+        self.win.s.set_baseline(method=vc.BASELINE_METHODS[self.c_method.currentIndex()][0], smooth=float(self.c_flex.value()),
+                                degree=int(self.c_deg.value()), skip_s=float(self.c_skip.value()), reject=self.c_rej.isChecked())
+        self._scores = {}
+        self._opts.clear()
+        self.win.refresh_baseline_ui()
+        self.refresh()
+
+    def _tune_page(self):
+        w = W.QWidget()
+        v = W.QVBoxLayout(w)
+        v.setContentsMargins(0, 0, 0, 0)
+        r = W.QHBoxLayout()
+        r.addWidget(W.QLabel("Vary"))
+        self.t_what = W.QComboBox()
+        self.t_what.addItems(["Skip at start", "Polynomial degree", "Flexibility (LOWESS)", "Flexibility (smoothing spline)"])
+        r.addWidget(self.t_what)
+        b = W.QPushButton("Run")
+        b.setToolTip("Score the fit in use at each value, for the selected isotope and for the median of a spread of the ticked isotopes. "
+                     "The Background lines are read once for all the skips")
+        b.clicked.connect(self.run_tune)
+        r.addWidget(b)
+        self.t_use = W.QPushButton("Use best")
+        self.t_use.setEnabled(False)
+        self.t_use.clicked.connect(self.use_tuned)
+        r.addWidget(self.t_use)
+        r.addStretch(1)
+        v.addLayout(r)
+        self.t_plot = pg.PlotWidget()
+        self.t_plot.showGrid(x=True, y=True, alpha=0.2)
+        self.t_plot.addLegend()
+        v.addWidget(self.t_plot, 1)
+        self.t_info = W.QLabel("Run a sweep to see the score against the setting. Lower is better, and the minimum marks the best value.")
+        self.t_info.setWordWrap(True)
+        v.addWidget(self.t_info)
+        self._tuned = None
+        return w
+
+    def _score_fits(self, seg, labels, spec_of):
+        """{label: cross-validation score} of the given fit for each label, one comparison per distinct fit."""
+        groups = {}
+        for l in labels:
+            groups.setdefault(spec_of(l), []).append(l)
+        out = {}
+        for sp_, ls in groups.items():
+            r = vc.compare_baseline_methods(seg, [vc.parse_spec(sp_)], ls)
+            if r:
+                out.update(dict(zip(r[0]["channels"], r[0]["per_channel"])))
+        return out
+
+    def run_tune(self):
+        lab = self.current()
+        if lab is None or self.seg is None or not self.seg.ok:
+            return
+        bl = self.win.s.baseline
+        what = self.t_what.currentIndex()
+        names = self.kept()
+        order = sorted(names, key=lambda l: float(np.median(self.seg.cps[:, self.seg.labels.index(l)])))
+        reps = [order[i] for i in np.unique(np.linspace(0, len(order) - 1, min(12, len(order))).round().astype(int))] if order else [lab]
+        labels = list(dict.fromkeys([lab] + reps))
+        inuse = bl.specs()
+        W.QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            xs, sel, med, cyc = [], [], [], []
+            if what == 0:
+                xs_all = [round(0.25 * k, 2) for k in range(0, 11)]
+                segs = bl.ensure_skips(xs_all)
+                for x in xs_all:
+                    sg = segs[x]
+                    if not sg.ok or len(sg.t) < 8:
+                        continue
+                    sc = self._score_fits(sg, labels, lambda l: inuse[l])
+                    xs.append(x), sel.append(sc.get(lab, np.nan)), med.append(float(np.nanmedian([sc.get(l, np.nan) for l in reps]))), cyc.append(int(sg.n.sum()))
+            else:
+                if what == 1:
+                    cand = [(d, f"poly:{d}") for d in range(1, 9)]
+                elif what == 2:
+                    cand = [(f, f"lowess:{f:g}") for f in (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.97)]
+                else:
+                    cand = [(f, f"smooth:{f:g}") for f in (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0)]
+                for x, sp_ in cand:
+                    sc = self._score_fits(self.seg, labels, lambda l, sp_=sp_: sp_)
+                    xs.append(x), sel.append(sc.get(lab, np.nan)), med.append(float(np.nanmedian([sc.get(l, np.nan) for l in reps]))), cyc.append(int(self.seg.n.sum()))
+        finally:
+            W.QApplication.restoreOverrideCursor()
+        self.t_plot.clear()
+        if self.t_plot.plotItem.legend is not None:
+            self.t_plot.plotItem.legend.clear()
+        if not xs:
+            self.t_info.setText("Too few background stretches for a sweep.")
+            return
+        self.t_plot.plot(xs, sel, pen=pg.mkPen((255, 170, 90), width=2), symbol="o", symbolSize=6, symbolBrush=(255, 170, 90), name=f"{lab}")
+        self.t_plot.plot(xs, med, pen=pg.mkPen((120, 190, 255), width=2), symbol="s", symbolSize=6, symbolBrush=(120, 190, 255),
+                         name=f"median of {len(reps)} isotopes")
+        self.t_plot.setLabel("bottom", ["skip at start (s)", "polynomial degree", "LOWESS flexibility", "smoothing spline flexibility"][what])
+        self.t_plot.setLabel("left", "score (lower is better)")
+        self.t_plot.setLogMode(x=False, y=True)
+        ib, im = int(np.nanargmin(sel)), int(np.nanargmin(med))
+        self._tuned = (what, xs[im], xs[ib])
+        self.t_use.setEnabled(True)
+        txt = f"{lab}: best at {xs[ib]:g} (score {sel[ib]:.3g}). Median of the {len(reps)} isotopes: best at {xs[im]:g} (score {med[im]:.3g})."
+        if what == 0:
+            txt += " Cycles kept: " + ", ".join(f"{x:g} s: {c:,}" for x, c in zip(xs, cyc)) + ". A longer skip removes more washout but leaves fewer cycles, so the score rises again when counting noise takes over."
+        self.t_info.setText(txt + " Use best applies the value that is best for the median of the isotopes" + (", as the global polynomial degree." if what == 1 else
+                            " for the isotope shown as its own fit." if what >= 2 else "."))
+
+    def use_tuned(self):
+        if not self._tuned:
+            return
+        what, best_med, best_sel = self._tuned
+        if what == 0:
+            self.win.s.set_baseline(skip_s=float(best_med))
+        elif what == 1:
+            self.win.s.set_baseline(degree=int(best_med))
+        else:
+            lab = self.current()
+            if lab is None:
+                return
+            self.set_fit(lab, f"{'lowess' if what == 2 else 'smooth'}:{best_sel:g}")
+            return
+        self._scores = {}
+        self._opts.clear()
+        self.win.refresh_baseline_ui()
+        self.refresh()
 
     # -- data
     def kept(self):
@@ -21197,6 +21404,7 @@ class BaselineView(W.QWidget):
         st = bl.settings
         names = self.kept()
         keep_sel = self.current()
+        self._sync_controls()
         self._busy = True
         try:
             t = self.table
@@ -21407,6 +21615,14 @@ class BaselineView(W.QWidget):
                 self.plt.addItem(fill)
                 self.plt.plot([], [], pen=pg.mkPen(*self.FAMILY[vc.spec_family(spec)], 120, width=6), name=f"\u00b11 sd of a held-out stretch ({sd:,.3g} cps)")
         self.plt.plot((seg.t - t0) / 60.0, y, pen=None, symbol="o", symbolSize=4, symbolBrush=(150, 150, 150, 160), name="background means")
+        o_use = next((o for o in self.options(lab) if o["spec"] == spec), None)
+        if o_use is not None:
+            res = o_use["obs"] - o_use["pred"]
+            sd = float(np.sqrt(np.nanmean(res ** 2)))
+            bad = np.isfinite(res) & (np.abs(res) > 3 * sd) if sd > 0 else np.zeros(len(res), bool)
+            if bad.any():
+                self.plt.plot(((seg.t - t0) / 60.0)[bad], y[bad], pen=None, symbol="o", symbolSize=9, symbolBrush=None,
+                              symbolPen=pg.mkPen((255, 70, 70), width=1.5), name=f"> 3 sd from prediction ({int(bad.sum())})")
         for k, sp_ in enumerate(sorted(self._plotted)):
             if sp_ == spec:
                 continue
@@ -26261,9 +26477,14 @@ class MainWindow(W.QMainWindow):
                 self.bl_show.setChecked(False)
                 self.bl_show.blockSignals(False)
                 raise ValueError("Open a .vit file first")
+            if self.centre_stack.currentWidget() is not self.bl_view:
+                self._panel_was_hidden = self.panel_btn.isChecked()
+                self.panel_btn.setChecked(True)               # hide the tabs: the fits get the whole window
             self.centre_stack.setCurrentWidget(self.bl_view)
             self.bl_view.refresh()
         else:
+            if self.centre_stack.currentWidget() is self.bl_view and not getattr(self, "_panel_was_hidden", False):
+                self.panel_btn.setChecked(False)
             self.centre_stack.setCurrentWidget(self.vsplit)
         if self.bl_show.isChecked() != on:
             self.bl_show.blockSignals(True)
