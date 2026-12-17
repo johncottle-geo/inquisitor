@@ -21529,7 +21529,7 @@ class BaselineView(W.QWidget):
                 t.setCellWidget(r, 2, kb)
                 cb = W.QComboBox()
                 best = bl.auto()[0].get(l)
-                cb.addItem(f"optimised: {vc.spec_text(best)}" if best and st.method == "auto" else f"all: {vc.spec_text(spec[l])}", "auto")
+                cb.addItem(f"* optimised: {vc.spec_text(best)}" if best and st.method == "auto" else f"all: {vc.spec_text(spec[l])}", "auto")
                 for sp_ in vc.OVERRIDE_SPECS:
                     cb.addItem(("* " if sp_ == best else "") + vc.spec_text(sp_), sp_)
                 ov = (st.overrides or {}).get(l)
