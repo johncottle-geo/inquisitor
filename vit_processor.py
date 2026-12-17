@@ -14578,6 +14578,182 @@ class CheckList(W.QWidget):
         self.changed.emit()
 
 
+class ChannelTree(CheckList):
+    """The channel list as a tree in mass order: an element with several isotopes is one row that opens to its isotopes, and its summed channel
+    (Sm_total) sits beside it. Elements with one isotope, and anything that is not an isotope, are plain rows. Same methods as CheckList."""
+    _TOTAL = re.compile(r"^([A-Z][a-z]?)_total(_nomb)?$")
+
+    def __init__(self):
+        super().__init__(element_box=True)
+        old = self.list
+        self.list = W.QTreeWidget()
+        self.list.setHeaderHidden(True)
+        self.list.setUniformRowHeights(True)
+        self.list.setRootIsDecorated(True)
+        self.layout().replaceWidget(old, self.list)
+        old.deleteLater()
+        self._quiet = False
+        self._timer = QtCore.QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(0)
+        self._timer.timeout.connect(self.changed.emit)
+        self.list.itemChanged.connect(self._item_changed)
+
+    def _item_changed(self, _it, _c=0):
+        if not self._quiet:
+            self._timer.start()
+
+    # ---- building
+    def _key(self, label):
+        m = re.match(r"^(\d+)([A-Z][a-z]?)(?:#\d+)?$", str(label))
+        if m:
+            return int(m.group(1)), m.group(2), None
+        t = self._TOTAL.match(str(label))
+        if t:
+            el = t.group(1)
+            ms = [int(x) for x in vc.SUM_ISOTOPES.get(el, [])] or [9999]
+            return min(ms) + (0.5 if t.group(2) else 0.3), el, "total"
+        return 99999, None, None
+
+    def set_items(self, specs, checked=None):
+        prev = set(self.checked())
+        want = prev if checked is None else set(checked)
+        iso, tot, other = {}, {}, []
+        for sp in specs:
+            mass, el, kind = self._key(sp)
+            if el is None:
+                other.append(sp)
+            elif kind == "total":
+                tot.setdefault(el, []).append((mass, sp))
+            else:
+                iso.setdefault(el, []).append((mass, sp))
+        order = {}
+        for el, v in iso.items():
+            order[el] = min(m for m, _l in v)
+        for el, v in tot.items():
+            order.setdefault(el, min(m for m, _l in v) - 0.3)
+        self._quiet = True
+        self.list.blockSignals(True)
+        self.list.clear()
+        flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsSelectable
+
+        def leaf(parent, label, shown=None):
+            it = W.QTreeWidgetItem(parent) if parent is not None else W.QTreeWidgetItem(self.list)
+            it.setText(0, shown or label)
+            it.setData(0, Qt.ItemDataRole.UserRole, label)
+            it.setFlags(flags)
+            it.setCheckState(0, CHECKED if label in want else UNCHECKED)
+            return it
+        for el in sorted(order, key=lambda e: (order[e], e)):
+            v = sorted(iso.get(el, []))
+            if len(v) == 1:
+                leaf(None, v[0][1])
+            elif len(v) > 1:
+                par = W.QTreeWidgetItem(self.list)
+                par.setText(0, f"{el}  ({len(v)} isotopes)")
+                par.setData(0, Qt.ItemDataRole.UserRole, None)
+                par.setFlags(flags | Qt.ItemFlag.ItemIsAutoTristate)
+                for _m, lab in v:
+                    leaf(par, lab)
+                par.setCheckState(0, CHECKED if all(lab in want for _m, lab in v) else
+                                  UNCHECKED if not any(lab in want for _m, lab in v) else Qt.CheckState.PartiallyChecked)
+            for _m, lab in sorted(tot.get(el, [])):
+                leaf(None, lab)
+        for lab in other:
+            leaf(None, lab)
+        self.list.blockSignals(False)
+        self._quiet = False
+        self._apply_filter()
+
+    # ---- reading
+    def _leaves(self):
+        out = []
+        for i in range(self.list.topLevelItemCount()):
+            it = self.list.topLevelItem(i)
+            if it.childCount():
+                out.extend(it.child(j) for j in range(it.childCount()))
+            else:
+                out.append(it)
+        return out
+
+    def items(self):
+        return [it.data(0, Qt.ItemDataRole.UserRole) for it in self._leaves()]
+
+    def checked(self):
+        return [it.data(0, Qt.ItemDataRole.UserRole) for it in self._leaves() if it.checkState(0) == CHECKED]
+
+    # ---- changing
+    def _apply_filter(self):
+        t = self.filter.text().lower()
+        for i in range(self.list.topLevelItemCount()):
+            top = self.list.topLevelItem(i)
+            if top.childCount():
+                vis = 0
+                for j in range(top.childCount()):
+                    c = top.child(j)
+                    hide = bool(t) and t not in c.text(0).lower()
+                    c.setHidden(hide)
+                    vis += 0 if hide else 1
+                top.setHidden(bool(t) and vis == 0)
+                if t and vis:
+                    top.setExpanded(True)
+            else:
+                top.setHidden(bool(t) and t not in top.text(0).lower())
+
+    def _set_leaf(self, it, state):
+        if it.checkState(0) != state:
+            it.setCheckState(0, state)
+
+    def set_all(self, state):
+        self._quiet = True
+        self.list.blockSignals(True)
+        for it in self._leaves():
+            if not it.isHidden():
+                self._set_leaf(it, state)
+        self.list.blockSignals(False)
+        self._quiet = False
+        self._sync_parents()
+        self.changed.emit()
+
+    def check_only(self, specs):
+        specs = set(specs)
+        self._quiet = True
+        self.list.blockSignals(True)
+        for it in self._leaves():
+            self._set_leaf(it, CHECKED if it.data(0, Qt.ItemDataRole.UserRole) in specs else UNCHECKED)
+        self.list.blockSignals(False)
+        self._quiet = False
+        self._sync_parents()
+        self.changed.emit()
+
+    def check_elements(self, replace):
+        els = {e.strip().capitalize() for e in self.elem_edit.text().replace(";", ",").split(",") if e.strip()}
+        self._quiet = True
+        self.list.blockSignals(True)
+        for it in self._leaves():
+            lab = it.data(0, Qt.ItemDataRole.UserRole)
+            m = self._TOTAL.match(str(lab))
+            hit = (m.group(1) if m else vc.element_of(str(lab))) in els
+            if hit:
+                self._set_leaf(it, CHECKED)
+            elif replace:
+                self._set_leaf(it, UNCHECKED)
+        self.list.blockSignals(False)
+        self._quiet = False
+        self._sync_parents()
+        self.changed.emit()
+
+    def _sync_parents(self):
+        """After leaves were changed with signals blocked, bring each element row's tick (all, some, none) in line."""
+        self.list.blockSignals(True)
+        for i in range(self.list.topLevelItemCount()):
+            top = self.list.topLevelItem(i)
+            if top.childCount():
+                st = {top.child(j).checkState(0) for j in range(top.childCount())}
+                top.setCheckState(0, CHECKED if st == {CHECKED} else UNCHECKED if st == {UNCHECKED} else Qt.CheckState.PartiallyChecked)
+        self.list.blockSignals(False)
+
+
 # ----------------------------------------------------------------------------- map view
 class MapViewBox(pg.ViewBox):
     """ViewBox with drawing tools. Shapes are reported as polygons in view coordinates."""
@@ -25772,7 +25948,7 @@ class MainWindow(W.QMainWindow):
         v.addLayout(r)
         b_pset.clicked.connect(lambda: self.apply_preset(False))
         b_padd.clicked.connect(lambda: self.apply_preset(True))
-        self.chan_list = CheckList(element_box=True)
+        self.chan_list = ChannelTree()
         self.chan_list.changed.connect(self.update_chan_count)
         self.chan_list.changed.connect(self._chan_changed_for_baseline)
         v.addWidget(self.chan_list, 4)
