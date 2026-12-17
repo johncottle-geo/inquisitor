@@ -14706,12 +14706,12 @@ class ChannelTree(CheckList):
     _Z["U"] = 93.5   # 237Np is lighter than 238U, so U follows Np
 
     @staticmethod
-    def shown(label):
-        """23Na is shown as Na23, with a * after the isotope usually read for its element. Other labels as they are"""
+    def shown(label, guide=False):
+        """23Na is shown as Na23, with a * after the isotope usually read for its element when guide is set (elements with several isotopes)"""
         m = re.match(r"^(\d+)([A-Z][a-z]?)(#\d+)?$", str(label))
         if not m:
             return str(label)
-        star = " *" if vc.PREFERRED_ISOTOPE.get(m.group(2)) == int(m.group(1)) and not m.group(3) else ""
+        star = " *" if guide and vc.PREFERRED_ISOTOPE.get(m.group(2)) == int(m.group(1)) and not m.group(3) else ""
         return f"{m.group(2)}{m.group(1)}{m.group(3) or ''}{star}"
 
     def __init__(self):
@@ -14772,7 +14772,7 @@ class ChannelTree(CheckList):
 
         def leaf(parent, label, shown=None):
             it = W.QTreeWidgetItem(parent) if parent is not None else W.QTreeWidgetItem(self.list)
-            it.setText(0, shown or self.shown(label))
+            it.setText(0, shown or self.shown(label, guide=parent is not None))
             it.setData(0, Qt.ItemDataRole.UserRole, label)
             it.setFlags(flags)
             it.setCheckState(0, CHECKED if label in want else UNCHECKED)
