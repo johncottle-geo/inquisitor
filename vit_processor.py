@@ -14594,6 +14594,7 @@ class CheckList(W.QWidget):
         self.filter.setPlaceholderText("filter")
         self.filter.setClearButtonEnabled(True)
         b_all, b_none = W.QPushButton("All"), W.QPushButton("None")
+        self.b_all, self.b_none = b_all, b_none
         for b in (b_all, b_none):
             b.setMaximumWidth(48)
         top.addWidget(self.filter, 1)
@@ -14706,6 +14707,8 @@ class ChannelTree(CheckList):
 
     def __init__(self):
         super().__init__(element_box=True)
+        for wdg in (self.filter, self.b_all, self.b_none):
+            wdg.setVisible(False)
         old = self.list
         self.list = W.QTreeWidget()
         self.list.setHeaderHidden(True)
@@ -26439,20 +26442,6 @@ class MainWindow(W.QMainWindow):
         lr.addWidget(self.lines_arrow)
         v.addLayout(lr)
         v.addWidget(g)
-        fill_body = self._fill_widget()
-        fill_body.setVisible(False)
-        hr = W.QHBoxLayout()
-        hr.setContentsMargins(0, 0, 0, 0)
-        hr.addWidget(self.fill_auto, 1)
-        self.fill_arrow = W.QToolButton()
-        self.fill_arrow.setArrowType(Qt.ArrowType.RightArrow)
-        self.fill_arrow.setCheckable(True)
-        self.fill_arrow.setAutoRaise(True)
-        self.fill_arrow.setToolTip("Show the settings")
-        self.fill_arrow.toggled.connect(lambda on: (fill_body.setVisible(on), self.fill_arrow.setArrowType(Qt.ArrowType.DownArrow if on else Qt.ArrowType.RightArrow)))
-        hr.addWidget(self.fill_arrow)
-        v.addLayout(hr)
-        v.addWidget(fill_body)
 
         v.addWidget(W.QLabel("Channels to keep"))
         r = W.QHBoxLayout()
@@ -26475,6 +26464,20 @@ class MainWindow(W.QMainWindow):
         self.chan_count = W.QLabel("")
         v.addWidget(self.chan_count)
         v.addWidget(self._baseline_widget())
+        fill_body = self._fill_widget()
+        fill_body.setVisible(False)
+        hr = W.QHBoxLayout()
+        hr.setContentsMargins(0, 0, 0, 0)
+        hr.addWidget(self.fill_auto, 1)
+        self.fill_arrow = W.QToolButton()
+        self.fill_arrow.setArrowType(Qt.ArrowType.RightArrow)
+        self.fill_arrow.setCheckable(True)
+        self.fill_arrow.setAutoRaise(True)
+        self.fill_arrow.setToolTip("Show the settings")
+        self.fill_arrow.toggled.connect(lambda on: (fill_body.setVisible(on), self.fill_arrow.setArrowType(Qt.ArrowType.DownArrow if on else Qt.ArrowType.RightArrow)))
+        hr.addWidget(self.fill_arrow)
+        v.addLayout(hr)
+        v.addWidget(fill_body)
         self.build_btn = W.QPushButton("Build map")
         self.build_btn.setObjectName("primary")
         self.build_btn.clicked.connect(self.build_map)
