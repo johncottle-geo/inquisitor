@@ -2355,7 +2355,7 @@ class Session:
         self.invalidate()
 
     def remove_layer(self, name):
-        self.layers = [l for l in self.layers if l.name != name]
+        self.layers = [l for l in self.layers if l.name != name and l.fill_src != name]
         self.invalidate()
 
     def extra_vars(self):
@@ -27997,6 +27997,7 @@ class MainWindow(W.QMainWindow):
                            ("Pb206/Pb204", ("206Pb", "204Pb"))):
             if all(n in have for n in need):
                 self.quick.addItem(expr)
+                self.quick_names[expr] = "ratio " + "/".join(need)      # each preset has its own name, e.g. "ratio 206Pb/238U"
         # zircon: everything that is not oxygen, as one sum (Si isotopes + Zr and Hf totals)
         zr = [l for l in ("28Si", "29Si") if l in have] + [l for l in ("Zr_total", "Hf_total") if l in have]
         if "Zr_total" in have and "Hf_total" in have and len(zr) >= 3:
@@ -29740,19 +29741,31 @@ class MainWindow(W.QMainWindow):
         self.refresh_phases()
 
     # ------------------------------------------------------------------ layers tab
-    def refresh_derived_table(self):
+    def user_layers(self):
+        """The layers the user made (Layers tab, normalised ratios). Null-filled copies made by Replace null are not listed."""
+        return [l for l in self.s.layers if not l.fill_src]
+
+    def refresh_derived_table(self, select=None):
         t = self.layer_table
-        t.setRowCount(len(self.s.layers))
-        for r, l in enumerate(self.s.layers):
+        mine = self.user_layers()
+        t.blockSignals(True)
+        t.setRowCount(len(mine))
+        for r, l in enumerate(mine):
             for c, txt in enumerate((l.name, l.expr, (f"{l.rm} = {l.accepted:g}, {l.drift}" if l.normalised else ""))):
                 it = W.QTableWidgetItem(txt)
                 it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                 t.setItem(r, c, it)
+        t.blockSignals(False)
+        if select is not None:
+            for r, l in enumerate(mine):
+                if l.name == select:
+                    t.selectRow(r)
 
     def layer_selected(self):
         r = self.layer_table.currentRow()
-        if 0 <= r < len(self.s.layers):
-            l = self.s.layers[r]
+        mine = self.user_layers()
+        if 0 <= r < len(mine):
+            l = mine[r]
             self.l_name.setText(l.name)
             self.l_expr.setText(l.expr)
 
@@ -29760,8 +29773,7 @@ class MainWindow(W.QMainWindow):
         if i > 0:
             e = self.quick.itemText(i)
             self.l_expr.setText(e)
-            if not self.l_name.text().strip():
-                self.l_name.setText(getattr(self, "quick_names", {}).get(e, e))
+            self.l_name.setText(getattr(self, "quick_names", {}).get(e, e))     # always the preset's own name, never the previous one
             self.quick.setCurrentIndex(0)
 
     @safe
@@ -29783,6 +29795,7 @@ class MainWindow(W.QMainWindow):
             s.layers.extend(old)
             raise
         self.refresh_layer_lists()
+        self.refresh_derived_table(select=name)
         self.disp_layer.setCurrentText(name)
         self.refresh_display()
 
@@ -29857,10 +29870,18 @@ class MainWindow(W.QMainWindow):
 
     @safe
     def remove_layer(self):
+        """Remove a layer you made: the selected row of the table, or else the layer named in the Name box. Channels and built-in layers cannot be removed."""
+        mine = self.user_layers()
         r = self.layer_table.currentRow()
-        if 0 <= r < len(self.s.layers):
-            self.s.remove_layer(self.s.layers[r].name)
-            self.refresh_layer_lists()
+        name = mine[r].name if 0 <= r < len(mine) else self.l_name.text().strip()
+        if name not in {l.name for l in mine}:
+            raise ValueError("Select one of the layers you added in the table (channels and built-in layers cannot be removed)")
+        self.s.remove_layer(name)
+        self.l_name.clear()
+        self.l_expr.clear()
+        self.refresh_layer_lists()
+        self.refresh_display()
+        self.statusBar().showMessage(f"Removed layer {name}")
 
     # ------------------------------------------------------------------ calibrate tab
     RATIO_PRESETS = (("Pb", 206, "U", 238), ("Pb", 207, "U", 235), ("Pb", 207, "Pb", 206), ("Pb", 208, "Th", 232),
